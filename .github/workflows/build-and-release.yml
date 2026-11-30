@@ -22,8 +22,21 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        shell: pwsh
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:COMMERCIAL_REPO) -and -not [string]::IsNullOrWhiteSpace($env:COMMERCIAL_TOKEN)) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
       - name: Checkout Private Commercial Module (Optional)
-        if: ${{ vars.COMMERCIAL_SUBMODULE_REPO != '' && secrets.COMMERCIAL_SUBMODULE_TOKEN != '' }}
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
@@ -119,8 +132,20 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if [ -n "$COMMERCIAL_REPO" ] && [ -n "$COMMERCIAL_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout Private Commercial Module (Optional)
-        if: ${{ vars.COMMERCIAL_SUBMODULE_REPO != '' && secrets.COMMERCIAL_SUBMODULE_TOKEN != '' }}
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
@@ -172,8 +197,20 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if [ -n "$COMMERCIAL_REPO" ] && [ -n "$COMMERCIAL_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout Private Commercial Module (Optional)
-        if: ${{ vars.COMMERCIAL_SUBMODULE_REPO != '' && secrets.COMMERCIAL_SUBMODULE_TOKEN != '' }}
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}

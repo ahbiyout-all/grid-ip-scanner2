@@ -24,8 +24,20 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if [ -n "$COMMERCIAL_REPO" ] && [ -n "$COMMERCIAL_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout Private Commercial Module (Optional)
-        if: ${{ vars.COMMERCIAL_SUBMODULE_REPO != '' && secrets.COMMERCIAL_SUBMODULE_TOKEN != '' }}
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
