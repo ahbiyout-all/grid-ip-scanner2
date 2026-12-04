@@ -1,0 +1,787 @@
+import {
+  DeviceAlias,
+  NetworkConfig,
+  ScanResult,
+  SnmpL2MappingResult,
+  TopologyEdge,
+  TopologyEdgeRelation,
+  TopologyGraphPayload,
+  TopologyLinkOrigin,
+  TopologyNode,
+  TopologyNodeTier,
+  TopologyRiskState,
+} from '../types';
+import { compareIpv4 } from './cidrUtils';
+import { ConflictInfo, isConflictAlert } from './conflictDetector';
+
+const INFRA_KEYWORDS = [
+  'cisco',
+  'hpe',
+  'hewlett',
+  'aruba',
+  'fortinet',
+  'juniper',
+  'palo alto',
+  'ahnlab',
+  'genians',
+  'iptime',
+  'efm',
+  'mikrotik',
+  'ubiquiti',
+  'unifi',
+  'dasan',
+  'ubiquoss',
+  'netgear',
+  'tp-link',
+  'asus',
+  'gateway',
+  'router',
+  'switch',
+  'firewall',
+  'access point',
+  'ap-',
+  'nas',
+  'synology',
+  'qnap',
+  'proxmox',
+  'esxi',
+];
+
+const VM_KEYWORDS = [
+  'vmware',
+  'virtualbox',
+  'qemu',
+  'kvm',
+  'docker',
+  'hyper-v',
+  'parallels',
+  'virtual',
+  'proxmox',
+  'wsl',
+  'container',
+];
+
+const HYPERVISOR_HOST_KEYWORDS = [
+  'proxmox',
+  'pve',
+  'esxi',
+  'hyper-v',
+  'docker',
+  'synology',
+  'qnap',
+  'unraid',
+  'truenas',
+  'nas',
+  'server',
+];
+
+const HYPERVISOR_PORTS = new Set([8006, 2375, 2376, 902, 5000, 5001, 2377, 16509]);
+
+export function detectSubnetGatewayIp(
+  subnet: string,
+  results: Record<string, ScanResult>,
+  explicitGatewayIp?: string
+): string {
+  if (explicitGatewayIp && explicitGatewayIp.startsWith(`${subnet}.`)) {
+    return explicitGatewayIp;
+  }
+  const dot1 = `${subnet}.1`;
+  const dot254 = `${subnet}.254`;
+  const dot253 = `${subnet}.253`;
+  if (results[dot1]?.status === 'active') return dot1;
+  if (results[dot254]?.status === 'active') return dot254;
+  if (results[dot253]?.status === 'active') return dot253;
+  return dot1;
+}
+
+function getSubnetPrefix(ip: string): string {
+  const parts = ip.split('.');
+  return parts.length >= 3 ? `${parts[0]}.${parts[1]}.${parts[2]}` : ip;
+}
+
+function normalizeSysName(name: string | undefined): string {
+  if (!name) return '';
+  return name.trim().toLowerCase().split('.')[0];
+}
+
+function isHypervisorCandidate(node: TopologyNode): boolean {
+  if (node.tier === 'gateway' || node.isSwitch || node.tier === 'vm') return false;
+  if (node.isHost) return true;
+  const hay = `${node.label} ${node.vendor || ''} ${node.deviceType || ''}`.toLowerCase();
+  if (HYPERVISOR_HOST_KEYWORDS.some((kw) => hay.includes(kw))) return true;
+  if ((node.openPorts || []).some((p) => HYPERVISOR_PORTS.has(p))) return true;
+  return false;
+}
+
+function resolveTier(
+  ip: string,
+  gatewayIp: string,
+  vendor: string,
+  hostname: string,
+  deviceType: string,
+  isProxyArp: boolean,
+  isLaaVm: boolean
+): TopologyNodeTier {
+  if (ip === gatewayIp) return 'gateway';
+  const haystack = `${vendor} ${hostname} ${deviceType}`.toLowerCase();
+  const looksHypervisor =
+    haystack.includes('proxmox') ||
+    haystack.includes('esxi') ||
+    haystack.includes('synology') ||
+    haystack.includes('qnap');
+  if (isProxyArp || INFRA_KEYWORDS.some((kw) => haystack.includes(kw))) {
+    return 'infra';
+  }
+  if (!looksHypervisor && (isLaaVm || VM_KEYWORDS.some((kw) => haystack.includes(kw)))) {
+    return 'vm';
+  }
+  return 'endpoint';
+}
+
+function getRiskEdgeRelation(riskState: TopologyRiskState): {
+  relation: TopologyEdgeRelation;
+  label?: string;
+} {
+  if (riskState === 'proxy_arp') {
+    return { relation: 'proxy_arp_alias', label: 'Proxy-ARP' };
+  }
+  if (riskState === 'conflict') {
+    return { relation: 'conflict_alert', label: 'Conflict' };
+  }
+  if (riskState === 'soft_trust') {
+    return { relation: 'soft_trust_link', label: 'Soft Trust' };
+  }
+  if (riskState === 'intruder') {
+    return { relation: 'intruder_link', label: 'Intruder' };
+  }
+  return { relation: 'uplink', label: undefined };
+}
+
+export function buildClientTopologyGraph(params: {
+  config: NetworkConfig;
+  results: Record<string, ScanResult>;
+  detectedConflicts: Map<string, ConflictInfo>;
+  detectedIntruders: Array<{ ip: string }>;
+  softTrustedDevices: Array<{ ip: string; similarityScore?: number }>;
+  aliases: Record<string, DeviceAlias>;
+  localIpInfo?: { ip: string; subnet: string } | null;
+  vlanTag?: string;
+  explicitGatewayIp?: string;
+  snmpL2Map?: SnmpL2MappingResult | null;
+}): TopologyGraphPayload {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const {
+    config,
+    results,
+    detectedConflicts,
+    detectedIntruders,
+    softTrustedDevices,
+    aliases,
+    localIpInfo,
+    vlanTag,
+    explicitGatewayIp,
+    snmpL2Map,
+  } = params;
+
+  const gatewayIp = detectSubnetGatewayIp(config.subnet, results, explicitGatewayIp);
+  const primaryPrefix = getSubnetPrefix(gatewayIp || `${config.subnet}.1`);
+  const intruderSet = new Set(detectedIntruders.map((d) => d.ip));
+  const softTrustMap = new Map(softTrustedDevices.map((d) => [d.ip, d]));
+
+  const activeItems = Object.values(results).filter((r) => r.status === 'active');
+  const nodes: TopologyNode[] = [];
+  const edges: TopologyEdge[] = [];
+
+  const hasGatewayActive = activeItems.some((item) => item.ip === gatewayIp);
+  if (!hasGatewayActive && activeItems.length > 0 && gatewayIp) {
+    nodes.push({
+      id: gatewayIp,
+      ip: gatewayIp,
+      label: 'Gateway / L3 Router',
+      tier: 'gateway',
+      riskState: 'normal',
+      openPortCount: 0,
+      vlanTag,
+      isActive: false,
+      hopDepth: 0,
+      childCount: 0,
+    });
+  }
+
+  const switchIps = new Set<string>((snmpL2Map?.switches || []).map((sw) => sw.switchIp));
+  const nodeByIp = new Map<string, TopologyNode>();
+  nodes.forEach((n) => nodeByIp.set(n.ip, n));
+
+  activeItems
+    .sort((a, b) => compareIpv4(a.ip, b.ip))
+    .forEach((item) => {
+      const dev = item.device;
+      const conflict = detectedConflicts.get(item.ip);
+      const isProxyArp = Boolean(conflict?.isGatewayProxyArp);
+      const isRealConflict = Boolean(isConflictAlert(conflict));
+      const isSoftTrust = softTrustMap.has(item.ip);
+      const isIntruder = intruderSet.has(item.ip);
+
+      let riskState: TopologyRiskState = 'normal';
+      let reason = '';
+      if (isRealConflict) {
+        riskState = 'conflict';
+        reason = conflict?.reason || 'IP/MAC conflict detected';
+      } else if (isProxyArp) {
+        riskState = 'proxy_arp';
+        reason = conflict?.reason || 'Benign Gateway/Infra Proxy-ARP';
+      } else if (isSoftTrust) {
+        riskState = 'soft_trust';
+        const sim = softTrustMap.get(item.ip)?.similarityScore;
+        reason = sim ? `Soft-Trust LAA Grace (${sim}%)` : 'Soft-Trust LAA Grace';
+      } else if (isIntruder) {
+        riskState = 'intruder';
+        reason = 'Unrecognized Host (Intruder Watch)';
+      }
+
+      const macClean = (dev?.mac || '').replace(/[:\-]/g, '').toUpperCase();
+      const alias = (macClean && aliases[macClean]) || aliases[item.ip];
+      const displayLabel =
+        alias?.nickname ||
+        (dev?.hostname && dev.hostname !== 'Unknown' ? dev.hostname : '') ||
+        dev?.realVendor ||
+        dev?.vendor ||
+        item.ip;
+
+      const l2Mapping = snmpL2Map?.hostMapByIp?.[item.ip];
+      const isSwitch = switchIps.has(item.ip);
+      const isLaaVm = dev?.ouiBlockType === 'LAA-VM';
+      const resolvedTier =
+        isSwitch && item.ip !== gatewayIp
+          ? 'infra'
+          : resolveTier(
+              item.ip,
+              gatewayIp,
+              dev?.realVendor || dev?.vendor || '',
+              dev?.hostname || '',
+              dev?.deviceType || '',
+              isProxyArp,
+              isLaaVm
+            );
+
+      const node: TopologyNode = {
+        id: item.ip,
+        ip: item.ip,
+        label: displayLabel,
+        mac: dev?.mac,
+        vendor: dev?.realVendor || dev?.vendor,
+        deviceType: dev?.deviceType,
+        tier: resolvedTier,
+        riskState,
+        latencyMs: dev?.latency,
+        openPorts: dev?.openPorts,
+        openPortCount: dev?.openPorts?.length || 0,
+        reason,
+        vlanTag,
+        isHost: localIpInfo?.ip === item.ip,
+        isActive: true,
+        isSwitch,
+        switchIp: l2Mapping?.switchIp || dev?.switchIp,
+        switchName: l2Mapping?.switchName || dev?.switchName,
+        switchPort: l2Mapping?.portName || dev?.switchPort,
+        vlanId: l2Mapping?.vlanId ?? dev?.switchVlanId,
+        speedMbps: l2Mapping?.speedMbps ?? dev?.switchPortSpeedMbps,
+        isUplink: l2Mapping?.isUplink ?? dev?.isUplink,
+        hopDepth: resolvedTier === 'gateway' ? 0 : undefined,
+        childCount: 0,
+      };
+      nodes.push(node);
+      nodeByIp.set(item.ip, node);
+    });
+
+  // 1. Register every polled SNMP L2 switch and build LLDP inter-switch hierarchy (Pro)
+  const switches = snmpL2Map?.switches || [];
+  const switchSummaryByIp = new Map<string, (typeof switches)[number]>();
+  const switchIpByName = new Map<string, string>();
+
+  switches.forEach((sw) => {
+    if (!sw.switchIp) return;
+    switchSummaryByIp.set(sw.switchIp, sw);
+
+    let swNode = nodeByIp.get(sw.switchIp);
+    if (!swNode) {
+      swNode = {
+        id: sw.switchIp,
+        ip: sw.switchIp,
+        label: sw.sysName || `Switch ${sw.switchIp}`,
+        deviceType: 'L2 Switch',
+        tier: sw.switchIp === gatewayIp ? 'gateway' : 'infra',
+        riskState: sw.error ? 'conflict' : 'normal',
+        reason: sw.error
+          ? `SNMP: ${sw.error}`
+          : `${sw.mappedMacCount} MACs · ${sw.totalPorts} ports`,
+        openPortCount: 0,
+        vlanTag,
+        isActive: !sw.error,
+        isSwitch: true,
+        hopDepth: sw.switchIp === gatewayIp ? 0 : undefined,
+        childCount: 0,
+      };
+      nodes.push(swNode);
+      nodeByIp.set(sw.switchIp, swNode);
+    } else {
+      swNode.isSwitch = true;
+      if (sw.sysName && swNode.label === sw.switchIp) {
+        swNode.label = sw.sysName;
+      }
+      if (swNode.tier !== 'gateway') {
+        swNode.tier = 'infra';
+      }
+    }
+
+    const normSys = normalizeSysName(sw.sysName);
+    const normLabel = normalizeSysName(swNode.label);
+    if (normSys) switchIpByName.set(normSys, sw.switchIp);
+    if (normLabel) switchIpByName.set(normLabel, sw.switchIp);
+    switchIpByName.set(sw.switchIp, sw.switchIp);
+  });
+
+  // Build undirected LLDP switch-to-switch neighbor links
+  interface LldpPeerLink {
+    peerIp: string;
+    localPort: string;
+    remotePort: string;
+  }
+  const lldpAdj = new Map<string, LldpPeerLink[]>();
+  const addLldpLink = (a: string, b: string, localPort: string, remotePort: string) => {
+    if (!a || !b || a === b) return;
+    const list = lldpAdj.get(a) || [];
+    if (!list.some((x) => x.peerIp === b)) {
+      list.push({ peerIp: b, localPort, remotePort });
+      lldpAdj.set(a, list);
+    }
+  };
+
+  switches.forEach((sw) => {
+    if (!sw.switchIp || !Array.isArray(sw.lldpNeighbors)) return;
+    sw.lldpNeighbors.forEach((nb) => {
+      const targetIp =
+        switchIpByName.get(normalizeSysName(nb.remoteSysName)) ||
+        switchIpByName.get((nb.remoteSysName || '').trim());
+      if (targetIp && targetIp !== sw.switchIp) {
+        addLldpLink(sw.switchIp, targetIp, nb.localPort || '', nb.remotePort || '');
+        addLldpLink(targetIp, sw.switchIp, nb.remotePort || '', nb.localPort || '');
+      }
+    });
+  });
+
+  // Choose core/root switches connected directly to gatewayIp via BFS so inter-switch chains stay acyclic
+  const gwNode = gatewayIp ? nodeByIp.get(gatewayIp) : undefined;
+  const gwMappingSwitchIp =
+    (gatewayIp && snmpL2Map?.hostMapByIp?.[gatewayIp]?.switchIp) || gwNode?.switchIp;
+  const rootSwitchIps = new Set<string>();
+
+  if (gatewayIp && switchSummaryByIp.has(gatewayIp)) {
+    rootSwitchIps.add(gatewayIp);
+  }
+  if (gwMappingSwitchIp && switchSummaryByIp.has(gwMappingSwitchIp)) {
+    rootSwitchIps.add(gwMappingSwitchIp);
+  }
+  const gwNameNorm = normalizeSysName(gwNode?.label);
+  switches.forEach((sw) => {
+    if (!sw.switchIp) return;
+    const pointsToGateway = (sw.lldpNeighbors || []).some((nb) => {
+      const rNorm = normalizeSysName(nb.remoteSysName);
+      return (
+        nb.remoteSysName === gatewayIp ||
+        (gwNameNorm && rNorm === gwNameNorm)
+      );
+    });
+    if (pointsToGateway) {
+      rootSwitchIps.add(sw.switchIp);
+    }
+  });
+
+  // For any disconnected switch component without a gateway-facing root, pick the highest-MAC switch as its uplink root
+  const switchVisited = new Set<string>();
+  const switchParent = new Map<string, { parentIp: string; localPort?: string; remotePort?: string; isInterSwitch: boolean }>();
+
+  const bfsSwitchQueue: string[] = [];
+  rootSwitchIps.forEach((ip) => {
+    switchVisited.add(ip);
+    bfsSwitchQueue.push(ip);
+    if (ip !== gatewayIp && gatewayIp) {
+      const sw = switchSummaryByIp.get(ip);
+      switchParent.set(ip, {
+        parentIp: gatewayIp,
+        localPort: sw?.uplinkPorts?.[0],
+        isInterSwitch: false,
+      });
+    }
+  });
+
+  const runSwitchBfs = () => {
+    while (bfsSwitchQueue.length > 0) {
+      const curIp = bfsSwitchQueue.shift()!;
+      const peers = lldpAdj.get(curIp) || [];
+      peers.forEach((p) => {
+        if (!switchVisited.has(p.peerIp)) {
+          switchVisited.add(p.peerIp);
+          switchParent.set(p.peerIp, {
+            parentIp: curIp,
+            localPort: p.localPort,
+            remotePort: p.remotePort,
+            isInterSwitch: true,
+          });
+          bfsSwitchQueue.push(p.peerIp);
+        }
+      });
+    }
+  };
+  runSwitchBfs();
+
+  // Handle remaining switches not reached from explicit root switches
+  const remainingSwitches = [...switches]
+    .filter((sw) => sw.switchIp && !switchVisited.has(sw.switchIp))
+    .sort((a, b) => (b.mappedMacCount || 0) - (a.mappedMacCount || 0) || compareIpv4(a.switchIp, b.switchIp));
+
+  remainingSwitches.forEach((sw) => {
+    if (switchVisited.has(sw.switchIp)) return;
+    switchVisited.add(sw.switchIp);
+    if (sw.switchIp !== gatewayIp && gatewayIp) {
+      switchParent.set(sw.switchIp, {
+        parentIp: gatewayIp,
+        localPort: sw.uplinkPorts?.[0],
+        isInterSwitch: false,
+      });
+    }
+    bfsSwitchQueue.push(sw.switchIp);
+    runSwitchBfs();
+  });
+
+  switchParent.forEach((info, swIp) => {
+    const swNode = nodeByIp.get(swIp);
+    const sw = switchSummaryByIp.get(swIp);
+    if (info.isInterSwitch) {
+      const portPair =
+        info.localPort && info.remotePort
+          ? `${info.localPort} ↔ ${info.remotePort}`
+          : info.localPort || info.remotePort || 'LLDP Uplink';
+      edges.push({
+        id: `${info.parentIp}->${swIp}:lldp`,
+        fromIp: info.parentIp,
+        toIp: swIp,
+        relation: 'switch_to_switch',
+        switchIp: info.parentIp,
+        localPort: info.localPort,
+        remotePort: info.remotePort,
+        isUplink: true,
+        linkOrigin: 'lldp_uplink',
+        latencyMs: swNode?.latencyMs,
+        label: portPair,
+      });
+    } else {
+      edges.push({
+        id: `${info.parentIp}->${swIp}:switch_uplink`,
+        fromIp: info.parentIp,
+        toIp: swIp,
+        relation: 'switch_uplink',
+        switchIp: swIp,
+        localPort: info.localPort,
+        isUplink: true,
+        linkOrigin: 'lldp_uplink',
+        latencyMs: swNode?.latencyMs,
+        label: sw?.uplinkPorts?.length ? `Uplink (${sw.uplinkPorts[0]})` : 'Switch Uplink',
+      });
+    }
+  });
+
+  // 2. Identify Multi-Subnet / Proxy-ARP Segment Routers & Virtualization Hosts (Free + Pro)
+  const segmentRouterByPrefix = new Map<string, string>();
+  const byPrefix = new Map<string, TopologyNode[]>();
+  nodes.forEach((n) => {
+    const prefix = getSubnetPrefix(n.ip);
+    const list = byPrefix.get(prefix) || [];
+    list.push(n);
+    byPrefix.set(prefix, list);
+  });
+
+  byPrefix.forEach((prefixNodes, prefix) => {
+    if (prefix === primaryPrefix) return;
+    const candidate =
+      prefixNodes.find((n) => n.ip === `${prefix}.1`) ||
+      prefixNodes.find((n) => n.ip === `${prefix}.254`) ||
+      prefixNodes.find((n) => n.ip === `${prefix}.253`) ||
+      prefixNodes.find((n) => n.riskState === 'proxy_arp' || (n.tier === 'infra' && !n.isSwitch));
+    if (candidate) {
+      if (candidate.tier === 'endpoint' || candidate.tier === 'vm') {
+        candidate.tier = 'infra';
+      }
+      segmentRouterByPrefix.set(prefix, candidate.ip);
+    }
+  });
+
+  // Mark virtualization / hypervisor hosts & index by subnet prefix and switch+port
+  const segmentRouterIps = new Set(segmentRouterByPrefix.values());
+  const virtualHostsByPrefix = new Map<string, TopologyNode[]>();
+  const physicalHostsBySwitchPort = new Map<string, TopologyNode>();
+
+  nodes.forEach((n) => {
+    if (!segmentRouterIps.has(n.ip) && isHypervisorCandidate(n)) {
+      n.isVirtualHost = true;
+      const prefix = getSubnetPrefix(n.ip);
+      const list = virtualHostsByPrefix.get(prefix) || [];
+      list.push(n);
+      virtualHostsByPrefix.set(prefix, list);
+    }
+    if (!n.isSwitch && n.tier !== 'vm' && n.switchIp && n.switchPort && !n.isUplink) {
+      const spKey = `${n.switchIp}::${n.switchPort}`;
+      const existing = physicalHostsBySwitchPort.get(spKey);
+      if (!existing || n.isHost || (!segmentRouterIps.has(n.ip) && isHypervisorCandidate(n))) {
+        physicalHostsBySwitchPort.set(spKey, n);
+      }
+    }
+  });
+
+  // Sort hypervisor candidates per prefix: dedicated hypervisor/NAS first, then local scanner host
+  virtualHostsByPrefix.forEach((list) => {
+    list.sort((a, b) => {
+      const aDedicated = !a.isHost && a.tier === 'infra' ? 0 : a.isHost ? 1 : 2;
+      const bDedicated = !b.isHost && b.tier === 'infra' ? 0 : b.isHost ? 1 : 2;
+      if (aDedicated !== bDedicated) return aDedicated - bDedicated;
+      return compareIpv4(a.ip, b.ip);
+    });
+  });
+
+  // 3. Connect remaining nodes with multi-tier parent precedence:
+  //    a) Guest VM sharing same non-uplink switch port as a physical host -> Host -> VM
+  //    b) SNMP L2 physical switch port -> Switch -> Node
+  //    c) Unmapped VM -> Hypervisor / Local Host -> VM (Free L2/Virtual hierarchy!)
+  //    d) Multi-subnet / Proxy-ARP segment router -> Endpoint (Free L3 multi-hop!)
+  //    e) Gateway direct uplink (preserving risk relations)
+  nodes.forEach((node) => {
+    if (node.ip === gatewayIp || node.isSwitch) return;
+
+    // 3a. Shared switch port hypervisor-VM nesting
+    if (node.tier === 'vm' && node.switchIp && node.switchPort && !node.isUplink) {
+      const spHost = physicalHostsBySwitchPort.get(`${node.switchIp}::${node.switchPort}`);
+      if (spHost && spHost.ip !== node.ip) {
+        const risk = getRiskEdgeRelation(node.riskState);
+        edges.push({
+          id: `${spHost.ip}->${node.ip}:vm_host`,
+          fromIp: spHost.ip,
+          toIp: node.ip,
+          relation: node.riskState === 'normal' ? 'virtual_host_link' : risk.relation,
+          linkOrigin: 'vm_host',
+          latencyMs: node.latencyMs,
+          label: risk.label || 'Virtual NIC',
+        });
+        return;
+      }
+    }
+
+    // 3b. SNMP L2 physical port link
+    if (node.switchIp && node.switchPort && nodeByIp.has(node.switchIp) && node.switchIp !== node.ip) {
+      const risk = getRiskEdgeRelation(node.riskState);
+      const portLabel = `${node.switchPort}${node.vlanId ? ` · V${node.vlanId}` : ''}`;
+      edges.push({
+        id: `${node.switchIp}->${node.ip}:l2`,
+        fromIp: node.switchIp,
+        toIp: node.ip,
+        relation: node.riskState === 'normal' ? 'physical_port' : risk.relation,
+        switchIp: node.switchIp,
+        switchPort: node.switchPort,
+        vlanId: node.vlanId,
+        speedMbps: node.speedMbps,
+        isUplink: node.isUplink,
+        linkOrigin: 'snmp_fdb',
+        latencyMs: node.latencyMs,
+        label: risk.label ? `${node.switchPort} · ${risk.label}` : portLabel,
+      });
+      return;
+    }
+
+    // 3c. Client-side Hypervisor / Local Host -> VM nesting (Free Tier)
+    if (node.tier === 'vm' && segmentRouterByPrefix.get(getSubnetPrefix(node.ip)) !== node.ip) {
+      const prefix = getSubnetPrefix(node.ip);
+      const candidates =
+        virtualHostsByPrefix.get(prefix) ||
+        virtualHostsByPrefix.get(primaryPrefix) ||
+        [];
+      const hostParent = candidates.find((c) => c.ip !== node.ip);
+      if (hostParent) {
+        const risk = getRiskEdgeRelation(node.riskState);
+        edges.push({
+          id: `${hostParent.ip}->${node.ip}:vm_host`,
+          fromIp: hostParent.ip,
+          toIp: node.ip,
+          relation: node.riskState === 'normal' ? 'virtual_host_link' : risk.relation,
+          linkOrigin: 'vm_host',
+          latencyMs: node.latencyMs,
+          label: risk.label || (hostParent.isHost ? 'Local VM' : 'Guest VM'),
+        });
+        return;
+      }
+    }
+
+    // 3d. Multi-subnet segment router / gateway hop (Free Tier L3)
+    const nodePrefix = getSubnetPrefix(node.ip);
+    const segRouterIp = segmentRouterByPrefix.get(nodePrefix);
+    if (segRouterIp && segRouterIp !== node.ip) {
+      const risk = getRiskEdgeRelation(node.riskState);
+      edges.push({
+        id: `${segRouterIp}->${node.ip}:l3_hop`,
+        fromIp: segRouterIp,
+        toIp: node.ip,
+        relation: node.riskState === 'normal' ? 'l3_next_hop' : risk.relation,
+        linkOrigin: 'l3_hop',
+        latencyMs: node.latencyMs,
+        label: risk.label || `${nodePrefix}.0/24`,
+      });
+      return;
+    }
+
+    // 3e. Direct uplink to Primary Gateway
+    if (gatewayIp) {
+      const risk = getRiskEdgeRelation(node.riskState);
+      const isSegRouter = segRouterIp === node.ip;
+      const relation: TopologyEdgeRelation =
+        isSegRouter && node.riskState === 'normal' ? 'l3_next_hop' : risk.relation;
+      const linkOrigin: TopologyLinkOrigin =
+        node.riskState === 'proxy_arp'
+          ? 'proxy_arp'
+          : isSegRouter
+          ? 'l3_hop'
+          : 'gateway';
+      edges.push({
+        id: `${gatewayIp}->${node.ip}`,
+        fromIp: gatewayIp,
+        toIp: node.ip,
+        relation,
+        linkOrigin,
+        latencyMs: node.latencyMs,
+        label: isSegRouter && !risk.label ? `L3 Hop (${nodePrefix})` : risk.label,
+      });
+    }
+  });
+
+  // 4. Compute deterministic acyclic parentIp, hopDepth, linkOrigin, and childCount via BFS from gatewayIp
+  const outgoing = new Map<string, TopologyEdge[]>();
+  edges.forEach((e) => {
+    const list = outgoing.get(e.fromIp) || [];
+    list.push(e);
+    outgoing.set(e.fromIp, list);
+  });
+
+  const depthVisited = new Set<string>();
+  const childCountMap = new Map<string, number>();
+  const bfsQueue: string[] = [];
+
+  if (gatewayIp && nodeByIp.has(gatewayIp)) {
+    const root = nodeByIp.get(gatewayIp)!;
+    root.hopDepth = 0;
+    root.parentIp = undefined;
+    root.linkOrigin = 'gateway';
+    depthVisited.add(gatewayIp);
+    bfsQueue.push(gatewayIp);
+  }
+
+  while (bfsQueue.length > 0) {
+    const curIp = bfsQueue.shift()!;
+    const curDepth = nodeByIp.get(curIp)?.hopDepth ?? 0;
+    const outEdges = outgoing.get(curIp) || [];
+    outEdges.forEach((e) => {
+      if (!depthVisited.has(e.toIp)) {
+        depthVisited.add(e.toIp);
+        const child = nodeByIp.get(e.toIp);
+        if (child) {
+          child.parentIp = curIp;
+          child.hopDepth = curDepth + 1;
+          child.linkOrigin = e.linkOrigin || 'gateway';
+          child.remotePort = e.remotePort;
+          childCountMap.set(curIp, (childCountMap.get(curIp) || 0) + 1);
+          bfsQueue.push(e.toIp);
+        }
+      }
+    });
+  }
+
+  // Fallback depth assignment for any isolated nodes
+  nodes.forEach((n) => {
+    if (n.hopDepth === undefined) {
+      n.hopDepth = n.tier === 'gateway' ? 0 : n.tier === 'infra' ? 1 : n.tier === 'vm' ? 3 : 2;
+    }
+    n.childCount = childCountMap.get(n.ip) || 0;
+  });
+
+  const elapsedUs = Math.max(
+    10,
+    Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) * 1000)
+  );
+
+  return {
+    subnet: config.subnet,
+    vlanTag,
+    gatewayIp,
+    nodes,
+    edges,
+    engine: 'client_topology_correlator',
+    elapsedMicroseconds: elapsedUs,
+  };
+}
+
+export function mergeNativeTopologyOverlay(
+  clientGraph: TopologyGraphPayload,
+  nativeGraph: TopologyGraphPayload | null
+): TopologyGraphPayload {
+  if (!nativeGraph || !Array.isArray(nativeGraph.nodes) || nativeGraph.subnet !== clientGraph.subnet) {
+    return clientGraph;
+  }
+  const nativeNodeMap = new Map(nativeGraph.nodes.map((n) => [n.ip, n]));
+  const mergedNodes: TopologyNode[] = clientGraph.nodes.map((node) => {
+    const nat = nativeNodeMap.get(node.ip);
+    if (!nat) return node;
+    return {
+      ...node,
+      tier: nat.tier || node.tier,
+      riskState:
+        node.riskState === 'normal' && nat.riskState !== 'normal'
+          ? nat.riskState
+          : node.riskState,
+      anomalyMask: nat.anomalyMask ?? node.anomalyMask,
+      reason: nat.reason || node.reason,
+    };
+  });
+
+  const edgeMap = new Map(nativeGraph.edges.map((e) => [e.id, e]));
+  const mergedNodeMap = new Map(mergedNodes.map((n) => [n.ip, n]));
+  const mergedEdges: TopologyEdge[] = clientGraph.edges.map((edge) => {
+    const nat = edgeMap.get(edge.id);
+    const natToNode = mergedNodeMap.get(edge.toIp);
+    let nextRelation = edge.relation;
+    if (edge.relation === 'uplink' && nat && nat.relation !== 'uplink') {
+      nextRelation = nat.relation;
+    } else if (
+      natToNode &&
+      natToNode.riskState !== 'normal' &&
+      (edge.relation === 'uplink' ||
+        edge.relation === 'physical_port' ||
+        edge.relation === 'virtual_host_link' ||
+        edge.relation === 'l3_next_hop')
+    ) {
+      const risk = getRiskEdgeRelation(natToNode.riskState);
+      if (risk.relation !== 'uplink') {
+        nextRelation = risk.relation;
+      }
+    }
+    return {
+      ...edge,
+      relation: nextRelation,
+      label: edge.label || nat?.label,
+    };
+  });
+
+  return {
+    ...clientGraph,
+    nodes: mergedNodes,
+    edges: mergedEdges,
+    engine: nativeGraph.engine || clientGraph.engine,
+    elapsedMicroseconds: nativeGraph.elapsedMicroseconds || clientGraph.elapsedMicroseconds,
+    summary: nativeGraph.summary ?? clientGraph.summary,
+  };
+}
