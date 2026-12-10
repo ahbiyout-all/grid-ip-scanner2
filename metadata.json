@@ -1,0 +1,8 @@
+{
+  "name": "Grid IP Scanner2 End-20261129",
+  "description": "A high-visibility IP scanning dashboard with a mobile-responsive grid view and AI-powered device identification. Created by AhBiYout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

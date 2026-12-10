@@ -1,0 +1,634 @@
+name: Build and Release Grid IP Scanner2
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  # ====================================================================
+  # JOB 0: Reclaim GitHub Actions Artifact Storage Before Parallel Builds
+  # ====================================================================
+  cleanup-artifacts:
+    name: Prune Stale Actions Artifacts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Cleanup Script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Prune Previous Workflow Artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: keep-current
+          KEEP_ARTIFACTS: "0"
+        run: node scripts/prune-old-artifacts.js
+
+  # ====================================================================
+  # JOB 1: Windows PC Executable (.exe) & Inno Setup Official Installer
+  # ====================================================================
+  build-windows:
+    name: Build Windows PC (.exe & Installer)
+    needs: [cleanup-artifacts]
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        shell: pwsh
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:COMMERCIAL_REPO) -and -not [string]::IsNullOrWhiteSpace($env:COMMERCIAL_TOKEN)) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Checkout Private Commercial Module (Optional)
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          ref: ${{ vars.COMMERCIAL_SUBMODULE_REF || 'main' }}
+          token: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+          path: commercial
+
+      - name: Resolve Build Edition
+        shell: pwsh
+        run: |
+          if ((Test-Path "commercial/frontend/index.ts") -and (Test-Path "commercial/backend/license_guard.go")) {
+            "EDITION=commercial" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "VITE_EDITION=commercial" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Building Commercial Edition (private submodule present)."
+          } else {
+            "EDITION=community" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "VITE_EDITION=community" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Building Free Community Edition (GNU GPL v3.0)."
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+
+      - name: Install Dependencies
+        run: npm ci || npm install
+
+      - name: Synchronize & Verify Version
+        run: |
+          node scripts/sync-version.js
+          node scripts/sync-version.js --check
+
+      - name: Install Inno Setup 6 Compiler
+        shell: pwsh
+        run: |
+          Write-Host "Installing Inno Setup 6 via Chocolatey..."
+          choco install innosetup -y --no-progress
+          $innoDir = "C:\Program Files (x86)\Inno Setup 6"
+          if (Test-Path "$innoDir\ISCC.exe") {
+            Write-Host "✅ Inno Setup 6 successfully installed at: $innoDir"
+            $innoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$innoDir;" + $env:PATH
+          } else {
+            Write-Host "⚠️ Warning: Inno Setup 6 not found at $innoDir"
+          }
+
+      - name: Build Web Bundle & Windows Portable .exe & Inno Setup Installer
+        shell: pwsh
+        run: |
+          $innoDir = "C:\Program Files (x86)\Inno Setup 6"
+          if (Test-Path $innoDir) {
+            $env:PATH = "$innoDir;" + $env:PATH
+          }
+          npm run build:exe
+
+      - name: Compile Official Inno Setup 8-Step Wizard Installer
+        shell: pwsh
+        run: |
+          $innoDir = "C:\Program Files (x86)\Inno Setup 6"
+          if (Test-Path $innoDir) {
+            $env:PATH = "$innoDir;" + $env:PATH
+          }
+          npm run build:installer
+
+      - name: Verify Windows Executables
+        shell: pwsh
+        run: |
+          Write-Host "=== Generated Root Executables ==="
+          Get-ChildItem -Path . -Filter "*.exe" | Select-Object Name, Length
+          Write-Host "=== Generated Installer Executables ==="
+          Get-ChildItem -Path dist_installer -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object Name, Length
+
+      - name: Upload PC Binaries
+        id: upload_artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            dist_installer/*Setup*.exe
+            dist_installer/*Portable*.exe
+            dist_installer/*Portable*.zip
+
+      - name: Fallback Direct Release Upload (Artifact Quota Bypass)
+        if: steps.upload_artifact.outcome != 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist_installer/*Setup*.exe dist_installer/*Portable*.exe dist_installer/*Portable*.zip)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "❌ Error: No Windows release binaries found in dist_installer/."
+            exit 1
+          fi
+          APP_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${APP_VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            if [ "$TAG" != "$EXPECTED_TAG" ]; then
+              echo "❌ Error: Git tag (${TAG}) does not match package.json version (${EXPECTED_TAG})!"
+              exit 1
+            fi
+          else
+            TAG="$EXPECTED_TAG"
+          fi
+          if [ "${VITE_EDITION}" = "commercial" ]; then
+            RELEASE_TITLE="Grid IP Scanner2 Pro $TAG (Commercial Edition - Windows & Mobile)"
+          else
+            RELEASE_TITLE="Grid IP Scanner2 $TAG (Community Edition - GPL v3.0)"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "$RELEASE_TITLE" --generate-notes || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${FILES[@]}" --clobber; then
+              echo "✅ Uploaded Windows assets directly to $TAG."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "❌ Error: Failed fallback direct upload for Windows assets."
+          exit 1
+
+  # ====================================================================
+  # JOB 2: Mobile Web & iOS PWA Distribution Package
+  # ====================================================================
+  build-web-mobile:
+    name: Build Mobile Web & iOS PWA Package
+    needs: [cleanup-artifacts]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if [ -n "$COMMERCIAL_REPO" ] && [ -n "$COMMERCIAL_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Private Commercial Module (Optional)
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          ref: ${{ vars.COMMERCIAL_SUBMODULE_REF || 'main' }}
+          token: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+          path: commercial
+
+      - name: Resolve Build Edition
+        run: |
+          if [ -f "commercial/frontend/index.ts" ] && [ -f "commercial/backend/license_guard.go" ]; then
+            echo "EDITION=commercial" >> $GITHUB_ENV
+            echo "VITE_EDITION=commercial" >> $GITHUB_ENV
+            echo "Building Commercial Edition (private submodule present)."
+          else
+            echo "EDITION=community" >> $GITHUB_ENV
+            echo "VITE_EDITION=community" >> $GITHUB_ENV
+            echo "Building Free Community Edition (GNU GPL v3.0)."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci || npm install
+
+      - name: Synchronize & Verify Version
+        run: |
+          node scripts/sync-version.js
+          node scripts/sync-version.js --check
+
+      - name: Build Web Bundle
+        run: npm run build
+
+      - name: Package Mobile & iOS PWA Bundle
+        run: node scripts/package-mobile.js
+
+      - name: Upload Mobile Web Artifacts
+        id: upload_artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-web-dist
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            *Mobile*.zip
+
+      - name: Fallback Direct Release Upload (Artifact Quota Bypass)
+        if: steps.upload_artifact.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          FILES=(*Mobile*.zip)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "❌ Error: No Mobile PWA zip found."
+            exit 1
+          fi
+          APP_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${APP_VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            if [ "$TAG" != "$EXPECTED_TAG" ]; then
+              echo "❌ Error: Git tag (${TAG}) does not match package.json version (${EXPECTED_TAG})!"
+              exit 1
+            fi
+          else
+            TAG="$EXPECTED_TAG"
+          fi
+          if [ "${VITE_EDITION}" = "commercial" ]; then
+            RELEASE_TITLE="Grid IP Scanner2 Pro $TAG (Commercial Edition - Windows & Mobile)"
+          else
+            RELEASE_TITLE="Grid IP Scanner2 $TAG (Community Edition - GPL v3.0)"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "$RELEASE_TITLE" --generate-notes || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${FILES[@]}" --clobber; then
+              echo "✅ Uploaded Mobile PWA assets directly to $TAG."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "❌ Error: Failed fallback direct upload for Mobile PWA assets."
+          exit 1
+
+  # ====================================================================
+  # JOB 3: Android Smartphone APK Builder
+  # ====================================================================
+  build-android-apk:
+    name: Build Android Mobile APK
+    needs: [cleanup-artifacts]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Check Private Commercial Module Config
+        id: commercial_cfg
+        env:
+          COMMERCIAL_REPO: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          COMMERCIAL_TOKEN: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+        run: |
+          if [ -n "$COMMERCIAL_REPO" ] && [ -n "$COMMERCIAL_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Private Commercial Module (Optional)
+        if: ${{ steps.commercial_cfg.outputs.enabled == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.COMMERCIAL_SUBMODULE_REPO }}
+          ref: ${{ vars.COMMERCIAL_SUBMODULE_REF || 'main' }}
+          token: ${{ secrets.COMMERCIAL_SUBMODULE_TOKEN }}
+          path: commercial
+
+      - name: Resolve Build Edition
+        id: edition
+        run: |
+          if [ -f "commercial/frontend/index.ts" ] && [ -f "commercial/backend/license_guard.go" ]; then
+            echo "EDITION=commercial" >> $GITHUB_ENV
+            echo "VITE_EDITION=commercial" >> $GITHUB_ENV
+            echo "go_tags=-tags commercial" >> $GITHUB_OUTPUT
+            echo "Building Commercial Edition (private submodule present)."
+          else
+            echo "EDITION=community" >> $GITHUB_ENV
+            echo "VITE_EDITION=community" >> $GITHUB_ENV
+            echo "go_tags=" >> $GITHUB_OUTPUT
+            echo "Building Free Community Edition (GNU GPL v3.0)."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK Environment & Accept Licenses
+        run: |
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || yes | sdkmanager --licenses 2>/dev/null || true
+
+      - name: Setup Go 1.22
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+
+      - name: Install Dependencies
+        run: npm ci || npm install
+
+      - name: Synchronize & Verify Version
+        run: |
+          node scripts/sync-version.js
+          node scripts/sync-version.js --check
+
+      - name: Build Web Assets
+        run: npm run build
+
+      - name: Cross-compile Go Engine for Android ARM64
+        run: |
+          echo "Cross-compiling native Go scanning engine for Android ARM64..."
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build ${{ steps.edition.outputs.go_tags }} -ldflags="-s -w" -o engine_arm64 . || true
+
+      - name: Package Android APK Structure
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          SKIP_GRADLE: '1'
+        run: node scripts/package-android.js
+
+      - name: Build Android APK via Gradle Wrapper
+        shell: bash
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          GRADLE_OPTS: -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m"
+        run: |
+          APP_VER=$(node -p "require('./package.json').version")
+          echo "Building Android APK for Grid IP Scanner2 v${APP_VER}..."
+          mkdir -p dist_android
+          if [ -d "android" ]; then
+            chmod +x android/gradlew || true
+            cd android
+            echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
+            # Clean and build with explicit single-threaded execution for CI stability
+            ./gradlew clean assembleDebug --no-daemon --stacktrace || ./gradlew clean assembleRelease --no-daemon --stacktrace
+            cd ..
+            
+            # Guarantee output directory exists and find generated APK
+            mkdir -p android/app/build/outputs/apk
+            FOUND_APK=$(find android/app/build/outputs/apk -type f -name "*.apk" 2>/dev/null | head -n 1)
+            if [ -z "$FOUND_APK" ]; then
+              FOUND_APK=$(find android/app -type f -name "*.apk" 2>/dev/null | head -n 1)
+            fi
+            if [ -n "$FOUND_APK" ] && [ -f "$FOUND_APK" ]; then
+              if [ "${VITE_EDITION}" = "commercial" ]; then
+                APK_PREFIX="Grid_IP_Scanner2_Pro"
+              else
+                APK_PREFIX="Grid_IP_Scanner2"
+              fi
+              cp -v "$FOUND_APK" "${APK_PREFIX}_v${APP_VER}.apk"
+              cp -v "$FOUND_APK" "dist_android/${APK_PREFIX}_v${APP_VER}.apk"
+              echo "✅ Successfully built and copied Android APK: ${APK_PREFIX}_v${APP_VER}.apk"
+            else
+              echo "❌ Error: APK not found after build!"
+              exit 1
+            fi
+          else
+            echo "❌ Error: android/ directory not found!"
+            exit 1
+          fi
+          echo "Android package build step completed on $(date)" > dist_android/build-status.txt
+          ls -la dist_android/
+
+      - name: Upload Android Artifacts
+        id: upload_artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-binaries
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            *.apk
+
+      - name: Fallback Direct Release Upload (Artifact Quota Bypass)
+        if: steps.upload_artifact.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          FILES=(*.apk)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "❌ Error: No Android APK found."
+            exit 1
+          fi
+          APP_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${APP_VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            if [ "$TAG" != "$EXPECTED_TAG" ]; then
+              echo "❌ Error: Git tag (${TAG}) does not match package.json version (${EXPECTED_TAG})!"
+              exit 1
+            fi
+          else
+            TAG="$EXPECTED_TAG"
+          fi
+          if [ "${VITE_EDITION}" = "commercial" ]; then
+            RELEASE_TITLE="Grid IP Scanner2 Pro $TAG (Commercial Edition - Windows & Mobile)"
+          else
+            RELEASE_TITLE="Grid IP Scanner2 $TAG (Community Edition - GPL v3.0)"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "$RELEASE_TITLE" --generate-notes || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${FILES[@]}" --clobber; then
+              echo "✅ Uploaded Android APK directly to $TAG."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "❌ Error: Failed fallback direct upload for Android APK."
+          exit 1
+
+  # ====================================================================
+  # JOB 4: Automated GitHub Releases Publisher (Push to main, Tag, or Manual)
+  # ====================================================================
+  publish-github-release:
+    name: Publish to GitHub Releases
+    needs: [build-windows, build-web-mobile, build-android-apk]
+    if: always() && !cancelled() && !contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (for version resolution)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve Release Version Tag
+        id: resolve_tag
+        run: |
+          APP_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${APP_VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+            if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
+              echo "❌ Error: Git tag (${RELEASE_TAG}) does not match package.json version (${EXPECTED_TAG})!"
+              exit 1
+            fi
+          else
+            RELEASE_TAG="$EXPECTED_TAG"
+          fi
+          echo "tag=${RELEASE_TAG}" >> $GITHUB_OUTPUT
+          echo "Resolved Target Release Tag: ${RELEASE_TAG}"
+
+      - name: Download All Workflow Artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets/
+
+      - name: Prepare Release Files (PC & Mobile)
+        run: |
+          mkdir -p release_files release_assets
+          
+          # 1. Windows Official Setup Installer, Portable Executable & Portable ZIP
+          find release_assets/ -type f -name "*Setup*.exe" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          find release_assets/ -type f -name "*Portable*.exe" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          find release_assets/ -type f -name "*Portable*.zip" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          if [ -d "dist_installer" ]; then
+            find dist_installer/ -type f -name "*Setup*.exe" -exec cp -v {} release_files/ \; 2>/dev/null || true
+            find dist_installer/ -type f -name "*Portable*.exe" -exec cp -v {} release_files/ \; 2>/dev/null || true
+            find dist_installer/ -type f -name "*Portable*.zip" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          fi
+
+          # 2. Android Mobile APK
+          find release_assets/ -type f -name "*.apk" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          find . -maxdepth 2 -type f -name "*.apk" -exec cp -v {} release_files/ \; 2>/dev/null || true
+
+          # 3. Mobile Web & iOS PWA Bundle (.zip)
+          find release_assets/ -type f -name "*Mobile*.zip" -exec cp -v {} release_files/ \; 2>/dev/null || true
+          find . -maxdepth 2 -type f -name "*Mobile*.zip" -exec cp -v {} release_files/ \; 2>/dev/null || true
+
+          # Remove duplicate bare executable if portable/setup exists
+          rm -f release_files/Grid_IP_Scanner2.exe 2>/dev/null || true
+
+          echo "=== Collected Release Files for GitHub Releases ==="
+          ls -la release_files/
+
+      - name: Publish Official GitHub Release via GitHub CLI (PC & Mobile)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.resolve_tag.outputs.tag }}"
+          echo "Publishing release assets for tag: $TAG..."
+          ls -la release_files/
+
+          HAS_LOCAL_FILES=false
+          if [ -n "$(ls -A release_files 2>/dev/null)" ]; then
+            HAS_LOCAL_FILES=true
+          fi
+
+          if ([ -f "commercial/frontend/index.ts" ] && [ -f "commercial/backend/license_guard.go" ]) || ls release_files/*_Pro_* >/dev/null 2>&1 || gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -q '_Pro_'; then
+            RELEASE_TITLE="Grid IP Scanner2 Pro $TAG (Commercial Edition - Windows & Mobile)"
+          else
+            RELEASE_TITLE="Grid IP Scanner2 $TAG (Community Edition - GPL v3.0)"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$HAS_LOCAL_FILES" = true ]; then
+              echo "Release $TAG exists. Uploading/updating remaining assets..."
+              gh release upload "$TAG" release_files/* --clobber
+            fi
+            REMOTE_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets | length')
+            if [ "${REMOTE_ASSETS:-0}" -eq 0 ]; then
+              echo "❌ Error: Release $TAG has 0 assets."
+              exit 1
+            fi
+            IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+            if [ "$IS_DRAFT" = "true" ]; then
+              echo "Promoting draft release $TAG to published..."
+              gh release edit "$TAG" --draft=false --title "$RELEASE_TITLE"
+            fi
+          else
+            if [ "$HAS_LOCAL_FILES" != true ]; then
+              echo "❌ Error: No release assets collected in release_files/ and no fallback draft release found for $TAG."
+              exit 1
+            fi
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" release_files/* \
+              --title "$RELEASE_TITLE" \
+              --generate-notes
+          fi
+          echo "🎉 Successfully published all release assets to GitHub Releases!"
+
+      - name: Prune Binary Assets from Older GitHub Releases (Keep Latest 3)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ steps.resolve_tag.outputs.tag }}
+          KEEP_RELEASES: "3"
+        run: node scripts/prune-old-release-assets.js
+
+      - name: Purge Workflow Artifacts After Release Publish
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: purge-all
+          KEEP_ARTIFACTS: "0"
+        run: node scripts/prune-old-artifacts.js
