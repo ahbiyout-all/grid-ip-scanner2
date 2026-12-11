@@ -1,0 +1,29 @@
+=====================================================================
+Grid IP Scanner2 v2.10.2 - 설치 및 주요 이용 고지 사항 (Notice Before Installation)
+=====================================================================
+
+[ 1. 백신 오탐지 안내 및 Windows Defender 예외 등록 (False Positive & Defender Exclusion) ]
+• 본 프로그램은 서브넷 대역의 장치들을 고속 탐색하는 순수 네트워크 진단 및 IP 관리 유틸리티입니다.
+• AhnLab V3, 알약, Microsoft Defender 등 백신의 클라우드 휴리스틱·평판 검사 과정에서 신규 배포 바이너리의 대량 소켓 통신을 오탐지하여 실행이나 다운로드를 차단할 수 있습니다.
+• 본 프로그램은 개인정보 수집, 시스템 훼손 또는 악성 동작이 포함되지 않은 정상적인 네트워크 진단 소프트웨어입니다.
+• [자동 예외 등록 지원]:
+  본 설치 마법사의 '추가 작업 선택' 단계에서 [Windows Defender 검사 예외 목록에 설치 폴더 자동 등록] 항목이 기본 선택되어 있어, 설치 완료 시 안전하게 예외 경로가 등록됩니다.
+• [수동 예외 등록 방법 (직접 등록 시)]:
+  PowerShell(관리자 권한)에서 다음 명령어를 실행하여 수동으로 등록할 수도 있습니다:
+  Add-MpPreference -ExclusionPath "C:\Program Files\Grid IP Scanner2"
+  Add-MpPreference -ExclusionProcess "Grid_IP_Scanner2.exe"
+
+[ 2. 이중 라이선스 및 이용 약관 고지 (Dual Licensing Notice) ]
+• Grid IP Scanner2는 커뮤니티 에디션(GNU GPL v3.0) 및 비독점·비공개 상용 라이선스(Commercial License)의 이중 라이선스 정책에 따라 배포됩니다.
+• 커뮤니티 에디션 오픈소스 범위는 GPL v3.0 조건 하에 무상 사용이 가능하며, 원본·수정본 외부 배포 시 소스 공개 의무가 적용됩니다(수정본 재배포 시 'Grid IP Scanner2' 상표·로고 사용 불가).
+• 정품 Pro/Enterprise 라이선스 키는 공식 바이너리의 직접·내부 업무 실행에 한정한 비독점·양도 불가 사용권을 부여하며, 소스코드 비공개 배포·리브랜딩(White-labeling)·상용 재배포에는 저작권자(AhBiYout)와의 별도 서면 상용 계약이 필요합니다.
+• 내장된 하드웨어 제조사 OUI 데이터(90,168건+)는 IEEE 공식 OUI 레지스트리, Wireshark Manuf Database 및 Ringmast4r OUI-Master-Database(MIT)를 기반으로 하며 원 저작권 고지를 준수합니다.
+
+[ 3. 시스템 연동 및 방화벽 자동 예외 등록 안내 (Firewall Exemption) ]
+• 스캔 통신의 원활한 작동을 위해 설치 과정에서 Windows Defender 방화벽의 인바운드/아웃바운드 허용 규칙이 자동으로 등록됩니다.
+• 제어판에서 프로그램 제거 시 등록된 방화벽 규칙과 Windows Defender 예외 항목은 자동으로 정리됩니다.
+
+=====================================================================
+Copyright (c) 2025-2026 AhBiYout. All rights reserved.
+공식 블로그: ahbiyoutvibe.blogspot.com
+=====================================================================
