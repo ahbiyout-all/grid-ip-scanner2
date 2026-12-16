@@ -1,0 +1,1387 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+var (
+	reMdnsLocal        = regexp.MustCompile(`([^\s\x00-\x1f\x7f\.\,]{1,50})\.local`)
+	reWsdScopesComp    = regexp.MustCompile(`(?i)<wsd:Scopes[^>]*>.*?/computer/([^\/\s<]+).*?</wsd:Scopes>`)
+	reUPnPManufacturer = regexp.MustCompile(`(?i)<manufacturer[^>]*>(.*?)</manufacturer>`)
+	reUPnPModelName    = regexp.MustCompile(`(?i)<modelName[^>]*>(.*?)</modelName>`)
+	reUPnPFriendlyName = regexp.MustCompile(`(?i)<friendlyName[^>]*>(.*?)</friendlyName>`)
+	reWebHTMLTitle     = regexp.MustCompile(`(?i)<title[^>]*>(.*?)</title>`)
+)
+
+func isValidLocalSSDPURL(rawURL, targetIP string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Hostname() == targetIP
+}
+
+// NameSourceType represents the protocol or method used to resolve a device's name
+type NameSourceType string
+
+const (
+	NameSourceCustom  = "CUSTOM"
+	NameSourceSMB     = "SMB"
+	NameSourceNetBIOS = "NETBIOS"
+	NameSourceMDNS    = "MDNS"
+	NameSourceWSD     = "WSD"
+	NameSourceUPnP    = "UPNP"
+	NameSourceSNMP    = "SNMP"
+	NameSourceDNS     = "DNS"
+	NameSourceWeb     = "WEB"
+	NameSourceUnknown = "UNKNOWN"
+)
+
+// NameResolutionResult contains the consolidated resolution output
+type NameResolutionResult struct {
+	BestName        string                 `json:"bestName"`
+	PrimarySource   string                 `json:"primarySource"`
+	HostnameSources map[string]string      `json:"hostnameSources"`
+	RealVendor      string                 `json:"realVendor,omitempty"`
+	DeviceModel     string                 `json:"deviceModel,omitempty"`
+	VendorSource    string                 `json:"vendorSource,omitempty"`
+	SnmpFingerprint *SnmpSwitchFingerprint `json:"snmpFingerprint,omitempty"`
+}
+
+// SnmpSwitchFingerprint captures active UDP 161 SNMP switch/router telemetry.
+type SnmpSwitchFingerprint struct {
+	Udp161Open  bool   `json:"udp161Open"`
+	AuthStatus  string `json:"authStatus"` // "matched" | "auth_required" | "none"
+	SysName     string `json:"sysName,omitempty"`
+	SysDescr    string `json:"sysDescr,omitempty"`
+	SysObjectID string `json:"sysObjectId,omitempty"`
+	Vendor      string `json:"vendor,omitempty"`
+	ModelHint   string `json:"modelHint,omitempty"`
+}
+
+// decodeNetworkBytes converts raw network bytes into valid UTF-8, handling both UTF-8 and ANSI multi-byte Korean characters
+func decodeNetworkBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	// Check if already valid UTF-8
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	return byteSliceToString(b)
+}
+
+// sanitizeDeviceName removes control characters, nulls, and trailing dots
+func sanitizeDeviceName(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, ".")
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	return s
+}
+
+// decodeUTF16LE converts little-endian UTF-16 bytes to Go string
+func decodeUTF16LE(b []byte) string {
+	if len(b)%2 != 0 {
+		b = b[:len(b)-1]
+	}
+	u16s := make([]uint16, len(b)/2)
+	for i := 0; i < len(u16s); i++ {
+		u16s[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+	}
+	return string(utf16.Decode(u16s))
+}
+
+// ============================================================================
+// 1. SMB NTLMSSP Negotiate / Challenge Probe (Port 445)
+// Resolves Windows 10/11 & Server NetBIOS computer names and DNS hostnames
+// ============================================================================
+
+func resolveSMBName(ctx context.Context, ip string, timeoutMs int) string {
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:445", ip))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	_ = conn.SetDeadline(deadline)
+
+	// SMB2 Negotiate Protocol Request (Dialects: 0x0202, 0x0210, 0x0300, 0x0302)
+	// NetBIOS Session header (4 bytes) + SMB2 Header (64 bytes) + Negotiate Context (36 bytes + 8 bytes dialects)
+	smb2Negotiate := []byte{
+		// NetBIOS Session Header (length = 108 bytes -> 0x00006c)
+		0x00, 0x00, 0x00, 0x6c,
+		// SMB2 Header
+		0xfe, 'S', 'M', 'B', // ProtocolId (\xfeSMB)
+		0x40, 0x00, // StructureSize (64)
+		0x00, 0x00, // CreditCharge
+		0x00, 0x00, // ChannelSequence / Reserved
+		0x00, 0x00, 0x00, 0x00, // Status
+		0x00, 0x00, // Command (0x0000 = NEGOTIATE)
+		0x1f, 0x00, // CreditsRequested (31)
+		0x00, 0x00, 0x00, 0x00, // Flags
+		0x00, 0x00, 0x00, 0x00, // NextCommand
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // MessageId (0)
+		0xfe, 0xff, 0x00, 0x00, // ProcessId (0xfffe)
+		0x00, 0x00, 0x00, 0x00, // TreeId
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // SessionId
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Signature
+		// Negotiate Request
+		0x24, 0x00, // StructureSize (36)
+		0x04, 0x00, // DialectCount (4)
+		0x01, 0x00, // SecurityMode (Signing Enabled)
+		0x00, 0x00, // Reserved
+		0x40, 0x00, 0x00, 0x00, // Capabilities
+		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+		0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, // ClientGuid
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ClientStartTime
+		// Dialects: SMB 2.0.2, SMB 2.1, SMB 3.0, SMB 3.0.2
+		0x02, 0x02, 0x10, 0x02, 0x00, 0x03, 0x02, 0x03,
+	}
+
+	if _, err := conn.Write(smb2Negotiate); err != nil {
+		return ""
+	}
+
+	respBuf := make([]byte, 4096)
+	n, err := conn.Read(respBuf)
+	if err != nil || n < 68 {
+		return ""
+	}
+
+	// Verify SMB2 Header in response
+	if !bytes.Equal(respBuf[4:8], []byte{0xfe, 'S', 'M', 'B'}) {
+		return ""
+	}
+
+	// Now send SMB2 Session Setup Request containing NTLMSSP NEGOTIATE
+	// NTLMSSP Negotiate Message (32 bytes)
+	ntlmsspNeg := []byte{
+		'N', 'T', 'L', 'M', 'S', 'S', 'P', 0x00, // Identifier
+		0x01, 0x00, 0x00, 0x00, // Message Type 1 (Negotiate)
+		0x05, 0xb2, 0x08, 0xa2, // Negotiate Flags (Unicode, OEM, Request Target, NTLM, etc.)
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Domain info
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Workstation info
+	}
+
+	secBlobLen := len(ntlmsspNeg)
+	secBlobOffset := 64 + 24 // SMB2 header (64) + Session Setup header (24) = 88 bytes from NetBIOS header
+
+	sessSetupReq := make([]byte, 4+64+24+secBlobLen)
+	// NetBIOS Session Header
+	totalLen := 64 + 24 + secBlobLen
+	sessSetupReq[1] = byte((totalLen >> 16) & 0xff)
+	sessSetupReq[2] = byte((totalLen >> 8) & 0xff)
+	sessSetupReq[3] = byte(totalLen & 0xff)
+
+	// SMB2 Header
+	copy(sessSetupReq[4:8], []byte{0xfe, 'S', 'M', 'B'})
+	sessSetupReq[8] = 0x40                                // StructureSize
+	sessSetupReq[16] = 0x01                               // Command 0x0001 (SESSION_SETUP)
+	sessSetupReq[18] = 0x1f                               // CreditsRequested
+	binary.LittleEndian.PutUint64(sessSetupReq[28:36], 1) // MessageId 1
+	sessSetupReq[36] = 0xfe
+	sessSetupReq[37] = 0xff // ProcessId
+
+	// Session Setup Request Body
+	bodyOffset := 4 + 64
+	sessSetupReq[bodyOffset] = 0x19 // StructureSize (25)
+	sessSetupReq[bodyOffset+1] = 0x00
+	sessSetupReq[bodyOffset+2] = 0x00 // Flags
+	sessSetupReq[bodyOffset+3] = 0x01 // SecurityMode
+	sessSetupReq[bodyOffset+4] = 0x00 // Capabilities
+	// SecurityBufferOffset (relative to start of SMB2 header at index 4)
+	binary.LittleEndian.PutUint16(sessSetupReq[bodyOffset+12:bodyOffset+14], uint16(secBlobOffset))
+	binary.LittleEndian.PutUint16(sessSetupReq[bodyOffset+14:bodyOffset+16], uint16(secBlobLen))
+
+	// Copy NTLMSSP payload
+	copy(sessSetupReq[4+secBlobOffset:], ntlmsspNeg)
+
+	if _, err := conn.Write(sessSetupReq); err != nil {
+		return ""
+	}
+
+	n, err = conn.Read(respBuf)
+	if err != nil || n < 120 {
+		return ""
+	}
+
+	// Search for NTLMSSP Challenge message signature ("NTLMSSP\x00\x02") in the response
+	ntlmIdx := bytes.Index(respBuf[:n], []byte("NTLMSSP\x00\x02\x00\x00\x00"))
+	if ntlmIdx == -1 {
+		return ""
+	}
+
+	challenge := respBuf[ntlmIdx:n]
+	if len(challenge) < 48 {
+		return ""
+	}
+
+	// Parse TargetInfo fields in NTLMSSP Challenge:
+	// TargetInfo length is at challenge offset 40 (uint16), offset is at challenge offset 44 (uint32)
+	targetInfoLen := int(binary.LittleEndian.Uint16(challenge[40:42]))
+	rawTargetInfoOffset := binary.LittleEndian.Uint32(challenge[44:48])
+
+	if rawTargetInfoOffset > uint32(len(challenge)) || targetInfoLen < 0 || targetInfoLen > len(challenge)-int(rawTargetInfoOffset) {
+		return ""
+	}
+	targetInfoOffset := int(rawTargetInfoOffset)
+
+	targetInfo := challenge[targetInfoOffset : targetInfoOffset+targetInfoLen]
+	idx := 0
+	var nbComputerName, dnsComputerName string
+
+	for idx+4 <= len(targetInfo) {
+		avId := binary.LittleEndian.Uint16(targetInfo[idx : idx+2])
+		avLen := int(binary.LittleEndian.Uint16(targetInfo[idx+2 : idx+4]))
+		idx += 4
+		if avId == 0x0000 || idx+avLen > len(targetInfo) { // MsvAvEOL
+			break
+		}
+		valBytes := targetInfo[idx : idx+avLen]
+		valStr := decodeUTF16LE(valBytes)
+
+		switch avId {
+		case 0x0001: // MsvAvNbComputerName
+			nbComputerName = sanitizeDeviceName(valStr)
+		case 0x0003: // MsvAvDnsComputerName
+			dnsComputerName = sanitizeDeviceName(valStr)
+		}
+		idx += avLen
+	}
+
+	if nbComputerName != "" {
+		return nbComputerName
+	}
+	if dnsComputerName != "" {
+		return strings.Split(dnsComputerName, ".")[0]
+	}
+
+	return ""
+}
+
+// ============================================================================
+// 2. NetBIOS Node Status Direct Socket Query (UDP 137)
+// Fast in-memory parsing without spawning external nbtstat.exe
+// ============================================================================
+
+func resolveNetBIOSNameFast(ctx context.Context, ip string, timeoutMs int) string {
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "udp", fmt.Sprintf("%s:137", ip))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs) * time.Millisecond))
+
+	// NetBIOS Node Status Request Packet (Wildcard '*')
+	packet := []byte{
+		0x80, 0x90, // Transaction ID
+		0x00, 0x00, // Flags (Query)
+		0x00, 0x01, // Questions (1)
+		0x00, 0x00, 0x00, 0x00, // Answer RRs, Authority RRs
+		0x00, 0x00, // Additional RRs
+		// Encoded '*' (0x20 + 'CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' + 0x00)
+		0x20, 0x43, 0x4b, 0x41, 0x41, 0x41, 0x41, 0x41,
+		0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+		0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+		0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+		0x41, 0x00,
+		0x00, 0x21, // Type: NBSTAT (0x0021)
+		0x00, 0x01, // Class: IN (0x0001)
+	}
+
+	if _, err := conn.Write(packet); err != nil {
+		return ""
+	}
+
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil || n < 57 {
+		return ""
+	}
+
+	// NetBIOS Node Status response has answer count, name count at offset 56
+	numNames := int(buf[56])
+	offset := 57
+
+	var bestName string
+	var serverName string
+
+	for i := 0; i < numNames && offset+18 <= n; i++ {
+		rawName := strings.TrimSpace(decodeNetworkBytes(buf[offset : offset+15]))
+		nameType := buf[offset+15]
+		flags := binary.BigEndian.Uint16(buf[offset+16 : offset+18])
+		isGroup := (flags & 0x8000) != 0
+
+		// Type 0x00 & Unique = Workstation / Machine Name
+		if nameType == 0x00 && !isGroup && rawName != "" && !strings.Contains(rawName, "__MSBROWSE__") {
+			bestName = sanitizeDeviceName(rawName)
+			break
+		}
+		// Type 0x20 & Unique = File Server Name
+		if nameType == 0x20 && !isGroup && serverName == "" {
+			serverName = sanitizeDeviceName(rawName)
+		}
+		offset += 18
+	}
+
+	if bestName != "" {
+		return bestName
+	}
+	return serverName
+}
+
+// ============================================================================
+// 3. mDNS / Bonjour Direct Unicast Query (UDP 5353)
+// Resolves Apple Mac, iPhone, iPad, Linux/Avahi, Smart TVs, IoT devices
+// ============================================================================
+
+func resolveMDNSNameFast(ctx context.Context, ip string, timeoutMs int) string {
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "udp", fmt.Sprintf("%s:5353", ip))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs) * time.Millisecond))
+
+	// Reverse IP in-addr.arpa for unicast PTR lookup
+	parts := strings.Split(ip, ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	revAddr := fmt.Sprintf("%s.%s.%s.%s.in-addr.arpa", parts[3], parts[2], parts[1], parts[0])
+
+	var query bytes.Buffer
+	query.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	for _, label := range strings.Split(revAddr, ".") {
+		query.WriteByte(byte(len(label)))
+		query.WriteString(label)
+	}
+	query.WriteByte(0x00)
+	query.Write([]byte{0x00, 0x0c, 0x00, 0x01}) // PTR, Class IN
+
+	if _, err := conn.Write(query.Bytes()); err != nil {
+		return ""
+	}
+
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil || n < 12 {
+		return ""
+	}
+
+	// Extract candidate printable string from response
+	respStr := decodeNetworkBytes(buf[:n])
+	match := reMdnsLocal.FindStringSubmatch(respStr)
+	if len(match) > 1 {
+		found := sanitizeDeviceName(match[1])
+		if !strings.EqualFold(found, "_services") && !strings.EqualFold(found, "_dns-sd") {
+			return found
+		}
+	}
+
+	return ""
+}
+
+// ============================================================================
+// 4. WS-Discovery Direct Probe (UDP 3702)
+// Resolves Windows 10/11 Discovery, ONVIF IP Cameras, Network Printers
+// ============================================================================
+
+func resolveWSDNameFast(ctx context.Context, ip string, timeoutMs int) string {
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "udp", fmt.Sprintf("%s:3702", ip))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs) * time.Millisecond))
+
+	wsdProbe := "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+		"<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\">" +
+		"<soap:Header>" +
+		"<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>" +
+		"<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action>" +
+		"<wsa:MessageID>urn:uuid:68e8e7a0-0000-0000-0000-000000000001</wsa:MessageID>" +
+		"</soap:Header>" +
+		"<soap:Body><wsd:Probe/></soap:Body>" +
+		"</soap:Envelope>"
+
+	if _, err := conn.Write([]byte(wsdProbe)); err != nil {
+		return ""
+	}
+
+	buf := make([]byte, 2048)
+	n, err := conn.Read(buf)
+	if err != nil || n == 0 {
+		return ""
+	}
+
+	xmlStr := decodeNetworkBytes(buf[:n])
+	// Parse <wsa:Address> or Scopes containing onvif/hardware/computer name
+	if strings.Contains(xmlStr, "onvif://www.onvif.org/name/") {
+		parts := strings.Split(xmlStr, "onvif://www.onvif.org/name/")
+		if len(parts) > 1 {
+			name := strings.Fields(parts[1])[0]
+			return sanitizeDeviceName(name)
+		}
+	}
+
+	if match := reWsdScopesComp.FindStringSubmatch(xmlStr); len(match) > 1 {
+		return sanitizeDeviceName(match[1])
+	}
+
+	return ""
+}
+
+// ============================================================================
+// 5. SSDP / UPnP Direct Probe (UDP 1900)
+// Resolves Smart TVs, Media Renderers, Routers, Home Appliances
+// ============================================================================
+
+type UPnPProbeDetails struct {
+	BestName     string
+	Manufacturer string
+	ModelName    string
+	FriendlyName string
+	ServerHeader string
+}
+
+func resolveUPnPExtended(ctx context.Context, ip string, timeoutMs int) UPnPProbeDetails {
+	var details UPnPProbeDetails
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "udp", fmt.Sprintf("%s:1900", ip))
+	if err != nil {
+		return details
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs) * time.Millisecond))
+
+	msg := "M-SEARCH * HTTP/1.1\r\n" +
+		"HOST: 239.255.255.250:1900\r\n" +
+		"MAN: \"ssdp:discover\"\r\n" +
+		"MX: 1\r\n" +
+		"ST: ssdp:all\r\n\r\n"
+
+	if _, err := conn.Write([]byte(msg)); err != nil {
+		return details
+	}
+
+	buf := make([]byte, 2048)
+	n, err := conn.Read(buf)
+	if err != nil || n == 0 {
+		return details
+	}
+
+	resp := string(buf[:n])
+	lines := strings.Split(resp, "\r\n")
+	var locationURL string
+
+	for _, l := range lines {
+		lower := strings.ToLower(l)
+		if strings.HasPrefix(lower, "location:") {
+			locationURL = strings.TrimSpace(l[9:])
+		} else if strings.HasPrefix(lower, "server:") {
+			details.ServerHeader = strings.TrimSpace(l[7:])
+		}
+	}
+
+	// If location URL is provided on the exact target host, try fast XML description fetch (up to 8KB)
+	if locationURL != "" && isValidLocalSSDPURL(locationURL, ip) {
+		httpCli := &http.Client{
+			Timeout: 350 * time.Millisecond,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		if req, reqErr := http.NewRequestWithContext(ctx, "GET", locationURL, nil); reqErr == nil {
+			if respXml, err := httpCli.Do(req); err == nil {
+				defer respXml.Body.Close()
+				body, _ := io.ReadAll(io.LimitReader(respXml.Body, 8192))
+				bodyStr := decodeNetworkBytes(body)
+
+				if m := reUPnPManufacturer.FindStringSubmatch(bodyStr); len(m) > 1 {
+					details.Manufacturer = sanitizeDeviceName(m[1])
+				}
+				if m := reUPnPModelName.FindStringSubmatch(bodyStr); len(m) > 1 {
+					details.ModelName = sanitizeDeviceName(m[1])
+				}
+				if m := reUPnPFriendlyName.FindStringSubmatch(bodyStr); len(m) > 1 {
+					details.FriendlyName = sanitizeDeviceName(m[1])
+				}
+			}
+		}
+	}
+
+	// Fallback to Server header vendor extraction if manufacturer is empty
+	if details.Manufacturer == "" && details.ServerHeader != "" {
+		srvLower := strings.ToLower(details.ServerHeader)
+		if strings.Contains(srvLower, "synology") {
+			details.Manufacturer = "Synology Inc."
+		} else if strings.Contains(srvLower, "iptime") || strings.Contains(srvLower, "efm") {
+			details.Manufacturer = "EFM Networks (ipTIME)"
+		} else if strings.Contains(srvLower, "samsung") {
+			details.Manufacturer = "Samsung Electronics"
+		} else if strings.Contains(srvLower, "lg") {
+			details.Manufacturer = "LG Electronics"
+		} else if strings.Contains(srvLower, "asus") {
+			details.Manufacturer = "ASUSTeK Computer Inc."
+		} else if strings.Contains(srvLower, "qnap") {
+			details.Manufacturer = "QNAP Systems, Inc."
+		} else if strings.Contains(srvLower, "canon") {
+			details.Manufacturer = "Canon Inc."
+		}
+	}
+
+	if details.FriendlyName != "" {
+		details.BestName = details.FriendlyName
+	} else if details.ModelName != "" {
+		details.BestName = details.ModelName
+	} else if details.ServerHeader != "" && !strings.Contains(strings.ToLower(details.ServerHeader), "upnp/1.0") {
+		details.BestName = sanitizeDeviceName(details.ServerHeader)
+	}
+
+	return details
+}
+
+func resolveUPnPNameFast(ctx context.Context, ip string, timeoutMs int) string {
+	d := resolveUPnPExtended(ctx, ip, timeoutMs)
+	return d.BestName
+}
+
+// ============================================================================
+// 6. SNMP Multi-OID Switch Fingerprint & Discovery (UDP 161)
+// Resolves Switches, Routers, NAS, and ICMP-blocked Network Infrastructure
+// ============================================================================
+
+const (
+	oidSysDescr    = "1.3.6.1.2.1.1.1.0"
+	oidSysObjectID = "1.3.6.1.2.1.1.2.0"
+	oidSysName     = "1.3.6.1.2.1.1.5.0"
+)
+
+var snmpEnterprisePENMap = map[int]string{
+	9:     "Cisco Systems",
+	11:    "HPE",
+	43:    "3Com / HPE",
+	171:   "D-Link",
+	311:   "Microsoft",
+	318:   "APC / Schneider",
+	674:   "Dell Technologies",
+	890:   "ZyXEL",
+	1916:  "Extreme Networks",
+	1991:  "Brocade / Ruckus",
+	2011:  "Huawei",
+	2021:  "Linux / Net-SNMP",
+	2636:  "Juniper Networks",
+	3955:  "Linksys",
+	4526:  "NETGEAR",
+	6296:  "Dasan Networks",
+	6486:  "Alcatel-Lucent Enterprise",
+	6527:  "Nokia",
+	6574:  "Synology Inc.",
+	7800:  "Ubiquoss",
+	8072:  "Linux / Net-SNMP",
+	9022:  "EFM Networks (ipTIME)",
+	10002: "Ubiquiti Inc.",
+	11863: "TP-Link",
+	12356: "Fortinet",
+	14823: "HPE Aruba",
+	14988: "MikroTik",
+	24681: "QNAP Systems",
+	25053: "Ruckus Wireless",
+	25506: "H3C",
+	30065: "Arista Networks",
+	35265: "Eltex",
+	41112: "Ubiquiti Inc.",
+}
+
+func encodeBERLength(n int) []byte {
+	if n < 0x80 {
+		return []byte{byte(n)}
+	}
+	if n <= 0xFF {
+		return []byte{0x81, byte(n)}
+	}
+	return []byte{0x82, byte(n >> 8), byte(n & 0xFF)}
+}
+
+func wrapBERTLV(tag byte, payload []byte) []byte {
+	lenBytes := encodeBERLength(len(payload))
+	out := make([]byte, 0, 1+len(lenBytes)+len(payload))
+	out = append(out, tag)
+	out = append(out, lenBytes...)
+	out = append(out, payload...)
+	return out
+}
+
+func encodeBEROidBytes(arcs []int) []byte {
+	if len(arcs) < 2 {
+		return nil
+	}
+	out := []byte{byte(arcs[0]*40 + arcs[1])}
+	for _, arc := range arcs[2:] {
+		if arc < 0x80 {
+			out = append(out, byte(arc))
+			continue
+		}
+		var parts []byte
+		v := arc
+		parts = append(parts, byte(v&0x7F))
+		for v >= 0x80 {
+			v >>= 7
+			parts = append(parts, byte((v&0x7F)|0x80))
+		}
+		for i := len(parts) - 1; i >= 0; i-- {
+			out = append(out, parts[i])
+		}
+	}
+	return out
+}
+
+func decodeBEROidBytes(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	first := int(raw[0]) / 40
+	second := int(raw[0]) % 40
+	if first > 2 {
+		first = 2
+		second = int(raw[0]) - 80
+	}
+	parts := []string{fmt.Sprintf("%d", first), fmt.Sprintf("%d", second)}
+	val := 0
+	inSubId := false
+	for i := 1; i < len(raw); i++ {
+		b := raw[i]
+		val = (val << 7) | int(b&0x7F)
+		inSubId = true
+		if (b & 0x80) == 0 {
+			parts = append(parts, fmt.Sprintf("%d", val))
+			val = 0
+			inSubId = false
+		}
+	}
+	if inSubId {
+		parts = append(parts, fmt.Sprintf("%d", val))
+	}
+	return strings.Join(parts, ".")
+}
+
+func readBERTLV(buf []byte, off int) (tag byte, val []byte, nextOff int, ok bool) {
+	if off < 0 || off+2 > len(buf) {
+		return 0, nil, off, false
+	}
+	tag = buf[off]
+	lByte := buf[off+1]
+	hdrLen := 2
+	var valLen int
+	if lByte < 0x80 {
+		valLen = int(lByte)
+	} else {
+		numBytes := int(lByte & 0x7F)
+		if numBytes == 0 || numBytes > 4 || off+2+numBytes > len(buf) {
+			return 0, nil, off, false
+		}
+		hdrLen += numBytes
+		for i := 0; i < numBytes; i++ {
+			valLen = (valLen << 8) | int(buf[off+2+i])
+		}
+	}
+	if valLen < 0 || off+hdrLen+valLen > len(buf) {
+		return 0, nil, off, false
+	}
+	return tag, buf[off+hdrLen : off+hdrLen+valLen], off + hdrLen + valLen, true
+}
+
+func buildSnmpGetPacket(version int, community string, reqID int32, oidList [][]int) []byte {
+	var varBinds []byte
+	for _, oid := range oidList {
+		oidTLV := wrapBERTLV(0x06, encodeBEROidBytes(oid))
+		nullTLV := []byte{0x05, 0x00}
+		varBind := wrapBERTLV(0x30, append(oidTLV, nullTLV...))
+		varBinds = append(varBinds, varBind...)
+	}
+	varBindSeq := wrapBERTLV(0x30, varBinds)
+
+	var reqIDBuf [4]byte
+	binary.BigEndian.PutUint32(reqIDBuf[:], uint32(reqID))
+	pduBody := make([]byte, 0, 16+len(varBindSeq))
+	pduBody = append(pduBody, wrapBERTLV(0x02, reqIDBuf[:])...)
+	pduBody = append(pduBody, 0x02, 0x01, 0x00) // error-status
+	pduBody = append(pduBody, 0x02, 0x01, 0x00) // error-index
+	pduBody = append(pduBody, varBindSeq...)
+	pdu := wrapBERTLV(0xA0, pduBody)
+
+	msgBody := make([]byte, 0, 16+len(community)+len(pdu))
+	msgBody = append(msgBody, 0x02, 0x01, byte(version))
+	msgBody = append(msgBody, wrapBERTLV(0x04, []byte(community))...)
+	msgBody = append(msgBody, pdu...)
+	return wrapBERTLV(0x30, msgBody)
+}
+
+func buildSnmpV3DiscoveryPacket() []byte {
+	// RFC 3414 SNMPv3 EngineID discovery: msgFlags=0x04 (reportable), USM empty user, ScopedPDU Get sysObjectID.0
+	msgID := wrapBERTLV(0x02, []byte{0x13, 0x37, 0x00, 0x03})
+	maxSize := wrapBERTLV(0x02, []byte{0x05, 0xDC}) // 1500
+	flags := wrapBERTLV(0x04, []byte{0x04})         // reportable, noAuthNoPriv
+	secModel := wrapBERTLV(0x02, []byte{0x03})      // USM
+	globalData := wrapBERTLV(0x30, bytes.Join([][]byte{msgID, maxSize, flags, secModel}, nil))
+
+	usmSeq := wrapBERTLV(0x30, bytes.Join([][]byte{
+		wrapBERTLV(0x04, nil), // authEngineId
+		{0x02, 0x01, 0x00},    // engineBoots
+		{0x02, 0x01, 0x00},    // engineTime
+		wrapBERTLV(0x04, nil), // userName
+		wrapBERTLV(0x04, nil), // authParams
+		wrapBERTLV(0x04, nil), // privParams
+	}, nil))
+	secParams := wrapBERTLV(0x04, usmSeq)
+
+	oidTLV := wrapBERTLV(0x06, encodeBEROidBytes([]int{1, 3, 6, 1, 2, 1, 1, 2, 0}))
+	vb := wrapBERTLV(0x30, append(oidTLV, 0x05, 0x00))
+	vbList := wrapBERTLV(0x30, vb)
+	pdu := wrapBERTLV(0xA0, bytes.Join([][]byte{
+		wrapBERTLV(0x02, []byte{0x13, 0x37, 0x00, 0x04}),
+		{0x02, 0x01, 0x00},
+		{0x02, 0x01, 0x00},
+		vbList,
+	}, nil))
+	scopedPdu := wrapBERTLV(0x30, bytes.Join([][]byte{
+		wrapBERTLV(0x04, nil),
+		wrapBERTLV(0x04, nil),
+		pdu,
+	}, nil))
+
+	msg := bytes.Join([][]byte{
+		{0x02, 0x01, 0x03}, // version = 3
+		globalData,
+		secParams,
+		scopedPdu,
+	}, nil)
+	return wrapBERTLV(0x30, msg)
+}
+
+func parseSnmpResponsePacket(packet []byte) (isSnmp bool, isReport bool, errStatus int, values map[string]string) {
+	values = make(map[string]string)
+	topTag, msgBody, _, ok := readBERTLV(packet, 0)
+	if !ok || topTag != 0x30 || len(msgBody) < 6 {
+		return false, false, 0, values
+	}
+
+	verTag, verVal, off, ok := readBERTLV(msgBody, 0)
+	if !ok || verTag != 0x02 || len(verVal) == 0 || len(verVal) > 2 {
+		return false, false, 0, values
+	}
+	ver := int(verVal[len(verVal)-1])
+
+	if ver == 3 {
+		// GlobalData + SecParams + ScopedPDU
+		_, _, off, ok = readBERTLV(msgBody, off) // msgGlobalData
+		if !ok {
+			return false, false, 0, values
+		}
+		_, _, off, ok = readBERTLV(msgBody, off) // msgSecurityParameters
+		if !ok {
+			return false, false, 0, values
+		}
+		scTag, scBody, _, ok := readBERTLV(msgBody, off)
+		if !ok || scTag != 0x30 {
+			return false, false, 0, values
+		}
+		_, _, scOff, ok := readBERTLV(scBody, 0) // contextEngineID
+		if !ok {
+			return false, false, 0, values
+		}
+		_, _, scOff, ok = readBERTLV(scBody, scOff) // contextName
+		if !ok {
+			return false, false, 0, values
+		}
+		pduTag, _, _, ok := readBERTLV(scBody, scOff)
+		if !ok {
+			return false, false, 0, values
+		}
+		if pduTag == 0xA8 || pduTag == 0xA2 {
+			return true, pduTag == 0xA8, 0, values
+		}
+		return false, false, 0, values
+	}
+
+	if ver != 0 && ver != 1 {
+		return false, false, 0, values
+	}
+
+	commTag, _, off, ok := readBERTLV(msgBody, off)
+	if !ok || commTag != 0x04 {
+		return false, false, 0, values
+	}
+	pduTag, pduBody, _, ok := readBERTLV(msgBody, off)
+	if !ok {
+		return false, false, 0, values
+	}
+	if pduTag != 0xA2 && pduTag != 0xA8 {
+		return false, false, 0, values
+	}
+	isSnmp = true
+	isReport = (pduTag == 0xA8)
+
+	// RequestID + ErrorStatus + ErrorIndex + VarBindList
+	_, _, pduOff, ok := readBERTLV(pduBody, 0)
+	if !ok {
+		return isSnmp, isReport, 0, values
+	}
+	errTag, errVal, pduOff, ok := readBERTLV(pduBody, pduOff)
+	if ok && errTag == 0x02 && len(errVal) > 0 {
+		errStatus = int(errVal[len(errVal)-1])
+	}
+	_, _, pduOff, ok = readBERTLV(pduBody, pduOff) // error-index
+	if !ok {
+		return isSnmp, isReport, errStatus, values
+	}
+	vblTag, vblBody, _, ok := readBERTLV(pduBody, pduOff)
+	if !ok || vblTag != 0x30 {
+		return isSnmp, isReport, errStatus, values
+	}
+
+	vbOff := 0
+	for vbOff < len(vblBody) {
+		vbTag, vbSeq, nextVbOff, vbOk := readBERTLV(vblBody, vbOff)
+		if !vbOk || vbTag != 0x30 {
+			break
+		}
+		vbOff = nextVbOff
+		oidTag, oidRaw, valOff, oidOk := readBERTLV(vbSeq, 0)
+		if !oidOk || oidTag != 0x06 {
+			continue
+		}
+		oidStr := decodeBEROidBytes(oidRaw)
+		valTag, valRaw, _, valOk := readBERTLV(vbSeq, valOff)
+		if !valOk {
+			continue
+		}
+		// Skip SNMPv2 exception tags (0x80 noSuchObject, 0x81 noSuchInstance, 0x82 endOfMibView) and NULL (0x05)
+		if valTag == 0x04 {
+			if s := sanitizeDeviceName(decodeNetworkBytes(valRaw)); s != "" {
+				values[oidStr] = s
+			}
+		} else if valTag == 0x06 {
+			if decoded := decodeBEROidBytes(valRaw); decoded != "" {
+				values[oidStr] = decoded
+			}
+		}
+	}
+
+	return isSnmp, isReport, errStatus, values
+}
+
+func inferVendorFromSnmpFingerprint(sysObjectID, sysDescr string) (vendor string, modelHint string) {
+	// 1. Parse enterprise PEN from 1.3.6.1.4.1.<PEN>...
+	const penPrefix = "1.3.6.1.4.1."
+	if strings.HasPrefix(sysObjectID, penPrefix) {
+		rest := strings.TrimPrefix(sysObjectID, penPrefix)
+		penStr := rest
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			penStr = rest[:dot]
+		}
+		var pen int
+		if _, err := fmt.Sscanf(penStr, "%d", &pen); err == nil && pen > 0 {
+			if v, ok := snmpEnterprisePENMap[pen]; ok {
+				vendor = v
+			}
+		}
+	}
+
+	// 2. Refine vendor & model hint from sysDescr
+	lower := strings.ToLower(sysDescr)
+	switch {
+	case strings.Contains(lower, "cisco") || strings.Contains(lower, "catalyst") || strings.Contains(lower, "nexus") || strings.Contains(lower, "ios"):
+		if vendor == "" {
+			vendor = "Cisco Systems"
+		}
+	case strings.Contains(lower, "aruba"):
+		vendor = "HPE Aruba"
+	case strings.Contains(lower, "procurve") || strings.Contains(lower, "hpe") || strings.Contains(lower, "comware"):
+		if vendor == "" {
+			vendor = "HPE"
+		}
+	case strings.Contains(lower, "mikrotik") || strings.Contains(lower, "routeros"):
+		vendor = "MikroTik"
+	case strings.Contains(lower, "ubiquiti") || strings.Contains(lower, "unifi") || strings.Contains(lower, "edgeswitch"):
+		vendor = "Ubiquiti Inc."
+	case strings.Contains(lower, "netgear"):
+		vendor = "NETGEAR"
+	case strings.Contains(lower, "tp-link") || strings.Contains(lower, "jetstream"):
+		vendor = "TP-Link"
+	case strings.Contains(lower, "d-link") || strings.Contains(lower, "dgs-") || strings.Contains(lower, "des-"):
+		vendor = "D-Link"
+	case strings.Contains(lower, "dasan"):
+		vendor = "Dasan Networks"
+	case strings.Contains(lower, "ubiquoss"):
+		vendor = "Ubiquoss"
+	case strings.Contains(lower, "iptime") || strings.Contains(lower, "efm"):
+		vendor = "EFM Networks (ipTIME)"
+	case strings.Contains(lower, "juniper") || strings.Contains(lower, "junos"):
+		vendor = "Juniper Networks"
+	case strings.Contains(lower, "fortinet") || strings.Contains(lower, "fortigate") || strings.Contains(lower, "fortiswitch"):
+		vendor = "Fortinet"
+	case strings.Contains(lower, "synology"):
+		vendor = "Synology Inc."
+	case strings.Contains(lower, "qnap"):
+		vendor = "QNAP Systems"
+	}
+
+	if sysDescr != "" {
+		modelHint = truncateUTF8(sanitizeDeviceName(sysDescr), 64)
+	}
+	return vendor, modelHint
+}
+
+func probeSNMPHostFingerprint(ctx context.Context, ip string, timeoutMs int, extraCommunities []string) SnmpSwitchFingerprint {
+	return probeSNMPHostFingerprintOnPort(ctx, ip, 161, timeoutMs, extraCommunities)
+}
+
+func probeSNMPHostFingerprintOnPort(ctx context.Context, ip string, port int, timeoutMs int, extraCommunities []string) SnmpSwitchFingerprint {
+	fp := SnmpSwitchFingerprint{
+		AuthStatus: "none",
+	}
+	if port <= 0 {
+		port = 161
+	}
+	if timeoutMs < 120 {
+		timeoutMs = 120
+	} else if timeoutMs > 1200 {
+		timeoutMs = 1200
+	}
+
+	dialer := &net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "udp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
+	if err != nil {
+		return fp
+	}
+	defer conn.Close()
+
+	// Candidate community order: vault/custom communities first, then default "public"
+	seenComm := make(map[string]bool)
+	var communities []string
+	for _, c := range extraCommunities {
+		trimmed := strings.TrimSpace(c)
+		if trimmed != "" && !seenComm[trimmed] {
+			seenComm[trimmed] = true
+			communities = append(communities, trimmed)
+		}
+	}
+	if !seenComm["public"] {
+		communities = append(communities, "public")
+	}
+
+	oids := [][]int{
+		{1, 3, 6, 1, 2, 1, 1, 5, 0}, // sysName.0
+		{1, 3, 6, 1, 2, 1, 1, 1, 0}, // sysDescr.0
+		{1, 3, 6, 1, 2, 1, 1, 2, 0}, // sysObjectID.0
+	}
+	buf := make([]byte, 2048)
+
+	tryQuery := func(pkt []byte, waitMs int) (bool, bool, int, map[string]string) {
+		_ = conn.SetDeadline(time.Now().Add(time.Duration(waitMs) * time.Millisecond))
+		if _, wErr := conn.Write(pkt); wErr != nil {
+			return false, false, 0, nil
+		}
+		n, rErr := conn.Read(buf)
+		if rErr != nil || n < 12 {
+			return false, false, 0, nil
+		}
+		return parseSnmpResponsePacket(buf[:n])
+	}
+
+	reqCounter := int32(0x13370001)
+	for _, comm := range communities {
+		for _, ver := range []int{1, 0} { // SNMPv2c (1), then SNMPv1 (0)
+			if ctx.Err() != nil {
+				return fp
+			}
+			reqCounter++
+			pkt := buildSnmpGetPacket(ver, comm, reqCounter, oids)
+			isSnmp, isReport, errStatus, vals := tryQuery(pkt, timeoutMs)
+			if !isSnmp {
+				// On SNMPv2c timeout, try SNMPv1 fallback for primary community only to keep scan fast
+				continue
+			}
+			fp.Udp161Open = true
+			if isReport {
+				fp.AuthStatus = "auth_required"
+				continue
+			}
+			if len(vals) > 0 {
+				fp.SysName = vals[oidSysName]
+				fp.SysDescr = vals[oidSysDescr]
+				fp.SysObjectID = vals[oidSysObjectID]
+				if fp.SysName != "" || fp.SysDescr != "" || fp.SysObjectID != "" {
+					fp.AuthStatus = "matched"
+					fp.Vendor, fp.ModelHint = inferVendorFromSnmpFingerprint(fp.SysObjectID, fp.SysDescr)
+					return fp
+				}
+			}
+			if errStatus != 0 {
+				fp.AuthStatus = "auth_required"
+			}
+		}
+	}
+
+	// Single lightweight SNMPv3 EngineID discovery fallback when community GET received no answer
+	if !fp.Udp161Open && ctx.Err() == nil {
+		isSnmp, _, _, _ := tryQuery(buildSnmpV3DiscoveryPacket(), timeoutMs)
+		if isSnmp {
+			fp.Udp161Open = true
+			fp.AuthStatus = "auth_required"
+		}
+	}
+
+	return fp
+}
+
+func resolveSNMPNameFast(ctx context.Context, ip string, timeoutMs int) string {
+	fp := probeSNMPHostFingerprint(ctx, ip, timeoutMs, nil)
+	if fp.SysName != "" {
+		return fp.SysName
+	}
+	return ""
+}
+
+// ============================================================================
+// 7. HTTP/HTTPS Web Title & TLS Certificate Common Name (CN)
+// Resolves Router Admin Pages, Web Cameras, Synology NAS, Network Devices
+// ============================================================================
+
+func resolveWebNameFast(ctx context.Context, ip string, openPorts []int, timeoutMs int) string {
+	candidatePorts := []int{80, 443, 8080, 8443, 5000}
+	var testPorts []int
+
+	if len(openPorts) > 0 {
+		for _, p := range openPorts {
+			for _, cp := range candidatePorts {
+				if p == cp {
+					testPorts = append(testPorts, p)
+					break
+				}
+			}
+		}
+	}
+	if len(testPorts) == 0 {
+		testPorts = []int{80}
+	}
+
+	parsedIP := net.ParseIP(strings.TrimSpace(ip))
+	if parsedIP == nil || parsedIP.To4() == nil {
+		return ""
+	}
+	targetIP := parsedIP.To4().String()
+
+	customTransport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialContext: (&net.Dialer{
+			Timeout: time.Duration(timeoutMs) * time.Millisecond,
+		}).DialContext,
+	}
+	defer customTransport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: customTransport,
+		Timeout:   time.Duration(timeoutMs+150) * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	for _, port := range testPorts {
+		scheme := "http"
+		if port == 443 || port == 8443 {
+			scheme = "https"
+		}
+		targetURL := fmt.Sprintf("%s://%s:%d", scheme, targetIP, port)
+		req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+
+		// If HTTPS, check TLS Peer Certificate Common Name / DNS Names
+		if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+			cn := resp.TLS.PeerCertificates[0].Subject.CommonName
+			if cn != "" && !strings.Contains(cn, "*") && !strings.EqualFold(cn, "localhost") {
+				resp.Body.Close()
+				return sanitizeDeviceName(cn)
+			}
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+
+		if matches := reWebHTMLTitle.FindStringSubmatch(decodeNetworkBytes(body)); len(matches) > 1 {
+			title := sanitizeDeviceName(matches[1])
+			if title != "" && !strings.EqualFold(title, "404 Not Found") && !strings.EqualFold(title, "403 Forbidden") {
+				return truncateUTF8(title, 40)
+			}
+		}
+	}
+
+	return ""
+}
+
+// ============================================================================
+// 8. Reverse DNS PTR Query
+// Resolves Local Router DHCP Reservations & Domain Names
+// ============================================================================
+
+func resolveDNSNameFast(ctx context.Context, ip string) string {
+	resolver := &net.Resolver{}
+	names, err := resolver.LookupAddr(ctx, ip)
+	if err == nil && len(names) > 0 {
+		clean := sanitizeDeviceName(names[0])
+		if clean != "" {
+			return clean
+		}
+	}
+	return ""
+}
+
+// ============================================================================
+// 9. Master Multi-Protocol Parallel Device Name Resolution Orchestrator
+// ============================================================================
+
+// ResolveDeviceNamesParallel concurrently probes all 7 protocols and arbitrates the best name
+func ResolveDeviceNamesParallel(ctx context.Context, ip string, openPorts []int, timeoutMs int) NameResolutionResult {
+	return ResolveDeviceNamesParallelWithHints(ctx, ip, openPorts, timeoutMs, nil, nil)
+}
+
+func ResolveDeviceNamesParallelWithHints(ctx context.Context, ip string, openPorts []int, timeoutMs int, extraSnmpCommunities []string, preSnmpFP *SnmpSwitchFingerprint) NameResolutionResult {
+	if timeoutMs < 300 {
+		timeoutMs = 300
+	}
+	if timeoutMs > 750 {
+		timeoutMs = 750
+	}
+
+	resCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs+100)*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	sources := make(map[string]string)
+
+	recordResult := func(source, name string) {
+		name = sanitizeDeviceName(name)
+		if name == "" {
+			return
+		}
+		mu.Lock()
+		sources[source] = name
+		mu.Unlock()
+	}
+
+	// 1. SMB NTLM Challenge (Port 445)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveSMBName(resCtx, ip, timeoutMs); name != "" {
+			recordResult(NameSourceSMB, name)
+		}
+	}()
+
+	// 2. NetBIOS Direct UDP 137
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveNetBIOSNameFast(resCtx, ip, timeoutMs); name != "" {
+			recordResult(NameSourceNetBIOS, name)
+		}
+	}()
+
+	// 3. mDNS / Bonjour (UDP 5353)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveMDNSNameFast(resCtx, ip, timeoutMs); name != "" {
+			recordResult(NameSourceMDNS, name)
+		}
+	}()
+
+	// 4. WS-Discovery (UDP 3702)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveWSDNameFast(resCtx, ip, timeoutMs); name != "" {
+			recordResult(NameSourceWSD, name)
+		}
+	}()
+
+	// 5. SSDP / UPnP (UDP 1900)
+	var upnpMfr, upnpModel string
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		upnpDet := resolveUPnPExtended(resCtx, ip, timeoutMs)
+		if upnpDet.BestName != "" {
+			recordResult(NameSourceUPnP, upnpDet.BestName)
+		}
+		mu.Lock()
+		if upnpDet.Manufacturer != "" {
+			upnpMfr = upnpDet.Manufacturer
+		}
+		if upnpDet.ModelName != "" {
+			upnpModel = upnpDet.ModelName
+		}
+		mu.Unlock()
+	}()
+
+	// 6. SNMP Multi-OID Probe (UDP 161)
+	var snmpFP SnmpSwitchFingerprint
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if preSnmpFP != nil && preSnmpFP.Udp161Open {
+			snmpFP = *preSnmpFP
+		} else {
+			snmpFP = probeSNMPHostFingerprint(resCtx, ip, timeoutMs, extraSnmpCommunities)
+		}
+		if snmpFP.SysName != "" {
+			recordResult(NameSourceSNMP, snmpFP.SysName)
+		}
+	}()
+
+	// 7. Reverse DNS PTR
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveDNSNameFast(resCtx, ip); name != "" {
+			recordResult(NameSourceDNS, name)
+		}
+	}()
+
+	// 8. Web Title / TLS CN
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if name := resolveWebNameFast(resCtx, ip, openPorts, timeoutMs); name != "" {
+			recordResult(NameSourceWeb, name)
+		}
+	}()
+
+	wg.Wait()
+
+	// Priority Arbitration Matrix:
+	// SMB > NetBIOS > mDNS > WSD > UPnP > SNMP > DNS > Web
+	priorityList := []string{
+		NameSourceSMB,
+		NameSourceNetBIOS,
+		NameSourceMDNS,
+		NameSourceWSD,
+		NameSourceUPnP,
+		NameSourceSNMP,
+		NameSourceDNS,
+		NameSourceWeb,
+	}
+
+	var bestName string
+	var primarySource string = NameSourceUnknown
+
+	for _, p := range priorityList {
+		if val, exists := sources[p]; exists && val != "" {
+			bestName = val
+			primarySource = p
+			break
+		}
+	}
+
+	var realVendor, deviceModel, vendorSource string
+	if upnpMfr != "" {
+		realVendor = upnpMfr
+		vendorSource = NameSourceUPnP
+		deviceModel = upnpModel
+	}
+
+	if realVendor == "" && snmpFP.Vendor != "" {
+		realVendor = snmpFP.Vendor
+		vendorSource = NameSourceSNMP
+		if deviceModel == "" && snmpFP.ModelHint != "" {
+			deviceModel = snmpFP.ModelHint
+		}
+	}
+
+	// mDNS manufacturer heuristic fallback
+	if realVendor == "" {
+		if mdnsName, exists := sources[NameSourceMDNS]; exists && mdnsName != "" {
+			lowerMdns := strings.ToLower(mdnsName)
+			if strings.Contains(lowerMdns, "iphone") || strings.Contains(lowerMdns, "ipad") || strings.Contains(lowerMdns, "macbook") || strings.Contains(lowerMdns, "imac") || strings.Contains(lowerMdns, "apple") {
+				realVendor = "Apple Inc."
+				vendorSource = NameSourceMDNS
+			} else if strings.Contains(lowerMdns, "synology") || strings.Contains(lowerMdns, "diskstation") {
+				realVendor = "Synology Inc."
+				vendorSource = NameSourceMDNS
+			} else if strings.Contains(lowerMdns, "canon") {
+				realVendor = "Canon Inc."
+				vendorSource = NameSourceMDNS
+			} else if strings.Contains(lowerMdns, "epson") {
+				realVendor = "Seiko Epson Corp."
+				vendorSource = NameSourceMDNS
+			} else if strings.Contains(lowerMdns, "samsung") {
+				realVendor = "Samsung Electronics"
+				vendorSource = NameSourceMDNS
+			} else if strings.Contains(lowerMdns, "lg-") || strings.Contains(lowerMdns, "lge") || strings.Contains(lowerMdns, "webos") || (strings.Contains(lowerMdns, "lg") && (strings.Contains(lowerMdns, "tv") || strings.Contains(lowerMdns, "electronics"))) {
+				realVendor = "LG Electronics"
+				vendorSource = NameSourceMDNS
+			}
+		}
+	}
+
+	var snmpFPPtr *SnmpSwitchFingerprint
+	if snmpFP.Udp161Open {
+		copied := snmpFP
+		snmpFPPtr = &copied
+	}
+
+	return NameResolutionResult{
+		BestName:        bestName,
+		PrimarySource:   primarySource,
+		HostnameSources: sources,
+		RealVendor:      realVendor,
+		DeviceModel:     deviceModel,
+		VendorSource:    vendorSource,
+		SnmpFingerprint: snmpFPPtr,
+	}
+}
