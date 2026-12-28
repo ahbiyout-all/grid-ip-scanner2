@@ -1,0 +1,984 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Pretendard", "Malgun Gothic", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", "D2Coding", "Malgun Gothic", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --ui-text-scale: 1;
+  --text-xs: calc(0.75rem * var(--ui-text-scale));
+  --text-sm: calc(0.875rem * var(--ui-text-scale));
+  --text-base: calc(1rem * var(--ui-text-scale));
+  --text-lg: calc(1.125rem * var(--ui-text-scale));
+  --text-xl: calc(1.25rem * var(--ui-text-scale));
+  --text-2xl: calc(1.5rem * var(--ui-text-scale));
+  --text-3xl: calc(1.875rem * var(--ui-text-scale));
+}
+
+.a4-report-page,
+.ui-scale-reset {
+  --ui-text-scale: 1;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+}
+
+@media print {
+  :root,
+  html {
+    --ui-text-scale: 1;
+    --text-xs: 0.75rem;
+    --text-sm: 0.875rem;
+    --text-base: 1rem;
+    --text-lg: 1.125rem;
+    --text-xl: 1.25rem;
+    --text-2xl: 1.5rem;
+    --text-3xl: 1.875rem;
+  }
+}
+
+@layer utilities {
+  .text-\[6px\] { font-size: clamp(6px, calc(6px * var(--ui-text-scale)), 7.5px); }
+  .text-\[7px\] { font-size: clamp(6.5px, calc(7px * var(--ui-text-scale)), 8.5px); }
+  .text-\[7\.5px\] { font-size: clamp(7px, calc(7.5px * var(--ui-text-scale)), 9px); }
+  .text-\[8px\] { font-size: calc(8px * var(--ui-text-scale)); }
+  .text-\[8\.5px\] { font-size: calc(8.5px * var(--ui-text-scale)); }
+  .text-\[9px\] { font-size: calc(9px * var(--ui-text-scale)); }
+  .text-\[9\.5px\] { font-size: calc(9.5px * var(--ui-text-scale)); }
+  .text-\[10px\] { font-size: calc(10px * var(--ui-text-scale)); }
+  .text-\[10\.5px\] { font-size: calc(10.5px * var(--ui-text-scale)); }
+  .text-\[11px\] { font-size: calc(11px * var(--ui-text-scale)); }
+  .text-\[11\.5px\] { font-size: calc(11.5px * var(--ui-text-scale)); }
+  .text-\[12px\] { font-size: calc(12px * var(--ui-text-scale)); }
+  .text-\[13px\] { font-size: calc(13px * var(--ui-text-scale)); }
+
+  @media (min-width: 768px) {
+    .md\:text-\[7px\] { font-size: clamp(6.5px, calc(7px * var(--ui-text-scale)), 8.5px); }
+    .md\:text-\[13px\] { font-size: calc(13px * var(--ui-text-scale)); }
+  }
+
+  .grid-cell-octet {
+    font-size: clamp(9.5px, calc(11px * var(--ui-text-scale)), 14px);
+  }
+  @media (min-width: 768px) {
+    .grid-cell-octet {
+      font-size: clamp(11px, calc(13px * var(--ui-text-scale)), 16.5px);
+    }
+  }
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  height: 100vh;
+  width: 100vw;
+}
+
+.mono { font-family: var(--font-mono); }
+.grid-cols-16 { grid-template-columns: repeat(16, minmax(0, 1fr)); }
+.grid-rows-16 { grid-template-rows: repeat(16, minmax(0, 1fr)); }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+* {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+@media (max-width: 767px) {
+  .mobile-notch-container,
+  .mobile-notch-panel {
+    padding-top: calc(env(safe-area-inset-top, 0px) + var(--mobile-notch-offset, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .mobile-notch-modal {
+    padding-top: calc(0.75rem + env(safe-area-inset-top, 0px) + var(--mobile-notch-offset, 0px)) !important;
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px)) !important;
+  }
+  .mobile-notch-modal > * {
+    max-height: calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - var(--mobile-notch-offset, 0px)) !important;
+  }
+}
+
+input {
+  user-select: text !important;
+}
+
+/* 2D Grid Canvas Smooth Scrollbar */
+.grid-scroll-canvas {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+  -webkit-overflow-scrolling: touch;
+}
+
+.grid-scroll-canvas::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.grid-scroll-canvas::-webkit-scrollbar-track {
+  background: transparent;
+  border-radius: 4px;
+}
+
+.grid-scroll-canvas::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 4px;
+}
+
+.grid-scroll-canvas::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.6);
+}
+
+.grid-scroll-canvas::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@keyframes gridFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes gridZoomIn95 {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes gridSlideInTop2 {
+  from { opacity: 0; transform: translateY(-0.5rem); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes gridSlideInBottom4 {
+  from { opacity: 0; transform: translateY(1rem); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: gridFadeIn 180ms ease-out both;
+}
+
+.animate-in.fade-in {
+  animation: gridFadeIn 180ms ease-out both;
+}
+
+.animate-in.zoom-in-95 {
+  animation: gridZoomIn95 180ms ease-out both;
+}
+
+.animate-in.slide-in-from-top-2 {
+  animation: gridSlideInTop2 180ms ease-out both;
+}
+
+.animate-in.slide-in-from-bottom-4 {
+  animation: gridSlideInBottom4 200ms ease-out both;
+}
+
+/* IPCell Active Probing Smooth Radar Pulse Effect (GPU-composited transform/opacity) */
+@keyframes ipCellRadarRing {
+  0% {
+    transform: scale(0.28);
+    opacity: 0.85;
+  }
+  65% {
+    opacity: 0.42;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+@keyframes ipCellRadarSweep {
+  0% {
+    transform: rotate(0deg) scale(1.35);
+  }
+  100% {
+    transform: rotate(360deg) scale(1.35);
+  }
+}
+
+@keyframes ipCellRadarCore {
+  0%, 100% {
+    opacity: 0.25;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+}
+
+.ipcell-radar-ring {
+  animation: ipCellRadarRing 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.ipcell-radar-ring-delay {
+  animation: ipCellRadarRing 1.35s cubic-bezier(0.16, 1, 0.3, 1) 0.675s infinite backwards;
+  will-change: transform, opacity;
+}
+
+.ipcell-radar-sweep-dark {
+  background: conic-gradient(
+    from 0deg,
+    rgba(251, 191, 36, 0.45) 0deg,
+    rgba(245, 158, 11, 0.16) 55deg,
+    transparent 115deg
+  );
+  animation: ipCellRadarSweep 1.5s linear infinite;
+  will-change: transform;
+}
+
+.ipcell-radar-sweep-light {
+  background: conic-gradient(
+    from 0deg,
+    rgba(217, 119, 6, 0.36) 0deg,
+    rgba(245, 158, 11, 0.14) 55deg,
+    transparent 115deg
+  );
+  animation: ipCellRadarSweep 1.5s linear infinite;
+  will-change: transform;
+}
+
+.ipcell-radar-core {
+  animation: ipCellRadarCore 1.35s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ipcell-radar-ring,
+  .ipcell-radar-ring-delay,
+  .ipcell-radar-sweep-dark,
+  .ipcell-radar-sweep-light,
+  .ipcell-radar-core {
+    animation: none;
+  }
+}
+
+/* SNMP Port Bandwidth Threshold Smooth Pulse Indicators (GPU-composited) */
+@keyframes snmpBwRingExpand {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.85;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes snmpBwCoreBreath {
+  0%, 100% {
+    transform: scale(0.92);
+    opacity: 0.78;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+}
+
+@keyframes snmpBwSurfacePulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+@keyframes snmpBwGradientShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.snmp-bw-ring-warn {
+  animation: snmpBwRingExpand 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.snmp-bw-ring-critical {
+  animation: snmpBwRingExpand 1.15s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.snmp-bw-pulse-warn {
+  animation: snmpBwCoreBreath 1.9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.snmp-bw-pulse-critical {
+  animation: snmpBwCoreBreath 1.15s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.snmp-bw-surface-warn {
+  background-image: linear-gradient(
+    115deg,
+    rgba(245, 158, 11, 0.08) 0%,
+    rgba(251, 191, 36, 0.24) 35%,
+    rgba(249, 115, 22, 0.22) 68%,
+    rgba(245, 158, 11, 0.08) 100%
+  );
+  background-size: 240% 240%;
+  animation: snmpBwGradientShift 3.6s ease-in-out infinite, snmpBwSurfacePulse 2.2s ease-in-out infinite;
+  will-change: background-position, opacity;
+}
+
+.snmp-bw-surface-critical {
+  background-image: linear-gradient(
+    115deg,
+    rgba(249, 115, 22, 0.14) 0%,
+    rgba(244, 63, 94, 0.28) 38%,
+    rgba(236, 72, 153, 0.24) 70%,
+    rgba(244, 63, 94, 0.14) 100%
+  );
+  background-size: 240% 240%;
+  animation: snmpBwGradientShift 2.1s ease-in-out infinite, snmpBwSurfacePulse 1.3s ease-in-out infinite;
+  will-change: background-position, opacity;
+}
+
+.snmp-bw-bar-warn {
+  background-image: linear-gradient(90deg, #f59e0b 0%, #fbbf24 50%, #f97316 100%);
+  background-size: 200% 100%;
+  animation: snmpBwGradientShift 2.8s ease-in-out infinite;
+  will-change: background-position;
+}
+
+.snmp-bw-bar-critical {
+  background-image: linear-gradient(90deg, #f97316 0%, #f43f5e 50%, #ec4899 100%);
+  background-size: 200% 100%;
+  animation: snmpBwGradientShift 1.6s ease-in-out infinite;
+  will-change: background-position;
+}
+
+.snmp-bw-edge-critical {
+  animation: snmpBwSurfacePulse 1.45s ease-in-out infinite;
+  will-change: opacity;
+}
+
+/* SNMP Port Throughput Sparkline Historical-Average Pulse Animations (GPU-composited) */
+@keyframes sparklineHaloPulse {
+  0%, 100% {
+    opacity: 0.22;
+  }
+  50% {
+    opacity: 0.82;
+  }
+}
+
+@keyframes sparklineBeaconRing {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.82;
+  }
+  75% {
+    transform: scale(2.55);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.55);
+    opacity: 0;
+  }
+}
+
+@keyframes sparklineBeaconCore {
+  0%, 100% {
+    transform: scale(0.94);
+    opacity: 0.88;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+.sparkline-transition {
+  transition: opacity 420ms cubic-bezier(0.16, 1, 0.3, 1),
+    stroke-width 360ms cubic-bezier(0.16, 1, 0.3, 1),
+    stroke 360ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.sparkline-halo-elevated {
+  animation: sparklineHaloPulse 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: opacity;
+}
+
+.sparkline-halo-surge {
+  animation: sparklineHaloPulse 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: opacity;
+}
+
+.sparkline-beacon-ring-elevated {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sparklineBeaconRing 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.sparkline-beacon-ring-surge {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sparklineBeaconRing 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.sparkline-beacon-core-elevated {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sparklineBeaconCore 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.sparkline-beacon-core-surge {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sparklineBeaconCore 1.35s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.sparkline-aura-elevated {
+  animation: sparklineHaloPulse 2.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.sparkline-aura-surge {
+  animation: sparklineHaloPulse 1.35s ease-in-out infinite;
+  will-change: opacity;
+}
+
+/* Active Topology Map Connection Glow & Pulse Animations (seamless & GPU-friendly) */
+@keyframes topologyEdgeGlowHealthy {
+  0%, 100% {
+    opacity: 0.16;
+    stroke-opacity: 0.72;
+  }
+  50% {
+    opacity: 0.44;
+    stroke-opacity: 1;
+  }
+}
+
+@keyframes topologyEdgeGlowPoe {
+  0%, 100% {
+    opacity: 0.24;
+    stroke: #eab308;
+  }
+  50% {
+    opacity: 0.62;
+    stroke: #fde047;
+  }
+}
+
+@keyframes topologyEdgeGlowWarn {
+  0%, 100% {
+    opacity: 0.26;
+    stroke: #f59e0b;
+  }
+  50% {
+    opacity: 0.72;
+    stroke: #fb923c;
+  }
+}
+
+@keyframes topologyEdgeGlowCritical {
+  0%, 100% {
+    opacity: 0.32;
+    stroke: #f43f5e;
+  }
+  50% {
+    opacity: 0.92;
+    stroke: #fb7185;
+  }
+}
+
+@keyframes topologyEdgeGlowTrace {
+  0%, 100% {
+    opacity: 0.28;
+    stroke: #0ea5e9;
+  }
+  50% {
+    opacity: 0.74;
+    stroke: #7dd3fc;
+  }
+}
+
+@keyframes topologyEdgeCoreWarn {
+  0%, 100% {
+    stroke: #f59e0b;
+  }
+  50% {
+    stroke: #fbbf24;
+  }
+}
+
+@keyframes topologyEdgeCoreCritical {
+  0%, 100% {
+    stroke: #f43f5e;
+  }
+  50% {
+    stroke: #fb7185;
+  }
+}
+
+@keyframes topologyEdgePacketFlow {
+  0% {
+    stroke-dashoffset: 100;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes topologyEdgePacketShimmer {
+  0%, 100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.96;
+  }
+}
+
+@keyframes topologyEdgeBurstFlow {
+  0% {
+    stroke-dashoffset: 102.75;
+  }
+  100% {
+    stroke-dashoffset: 2.75;
+  }
+}
+
+@keyframes topologyEdgeBurstPulse {
+  0%, 100% {
+    opacity: 0.28;
+  }
+  35% {
+    opacity: 0.94;
+  }
+  70% {
+    opacity: 0.48;
+  }
+}
+
+@keyframes topologyEndpointPulse {
+  0% {
+    transform: scale(0.72);
+    opacity: 0;
+  }
+  18% {
+    transform: scale(0.98);
+    opacity: 0.92;
+  }
+  78% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+@keyframes topologyEndpointGlowBreath {
+  0%, 100% {
+    opacity: 0.42;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.16);
+  }
+}
+
+@keyframes topologyMidRingPulse {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.88;
+  }
+  55% {
+    transform: scale(1.62);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.62);
+    opacity: 0;
+  }
+}
+
+.topology-edge-smooth {
+  transition: stroke 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    stroke-width 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-topology-edge="true"]:hover .topology-edge-smooth {
+  opacity: 0.98;
+  filter: brightness(1.22) saturate(1.2);
+}
+
+.topology-edge-particle-cluster {
+  transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  filter: var(--topo-particle-drop-shadow, none);
+  will-change: opacity;
+}
+
+[data-topology-edge="true"]:hover .topology-edge-particle-cluster {
+  filter: var(--topo-particle-drop-shadow, none) brightness(1.26);
+}
+
+.topology-edge-glow-healthy {
+  animation: topologyEdgeGlowHealthy 3.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: opacity;
+}
+
+.topology-edge-glow-poe {
+  animation: topologyEdgeGlowPoe 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: opacity, stroke;
+}
+
+.topology-edge-glow-warn {
+  animation: topologyEdgeGlowWarn 1.95s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: opacity, stroke;
+}
+
+.topology-edge-glow-critical {
+  animation: topologyEdgeGlowCritical 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: opacity, stroke;
+}
+
+.topology-edge-glow-trace {
+  animation: topologyEdgeGlowTrace 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: opacity, stroke;
+}
+
+.topology-edge-core-warn {
+  animation: topologyEdgeCoreWarn 2.0s ease-in-out infinite;
+  will-change: stroke;
+}
+
+.topology-edge-core-critical {
+  animation: topologyEdgeCoreCritical 1.15s ease-in-out infinite;
+  will-change: stroke;
+}
+
+.topology-edge-flow-normal {
+  animation: topologyEdgePacketFlow var(--topo-flow-dur, 4.0s) linear infinite;
+  will-change: stroke-dashoffset;
+}
+
+.topology-edge-flow-poe {
+  animation: topologyEdgePacketFlow var(--topo-flow-dur, 2.8s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 2.6s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-flow-warn {
+  animation: topologyEdgePacketFlow var(--topo-flow-dur, 2.0s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 1.9s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-flow-critical {
+  animation: topologyEdgePacketFlow var(--topo-flow-dur, 1.15s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 1.15s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-flow-trace {
+  animation: topologyEdgePacketFlow var(--topo-flow-dur, 2.4s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 2.1s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-stream-normal {
+  animation: topologyEdgePacketFlow var(--topo-particle-dur, 3.4s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 2.8s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-stream-poe {
+  animation: topologyEdgePacketFlow var(--topo-particle-dur, 2.35s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 2.1s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-stream-warn {
+  animation: topologyEdgePacketFlow var(--topo-particle-dur, 1.75s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 1.5s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-stream-critical {
+  animation: topologyEdgePacketFlow var(--topo-particle-dur, 1.05s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 1.05s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-stream-trace {
+  animation: topologyEdgePacketFlow var(--topo-particle-dur, 2.0s) linear infinite,
+    topologyEdgePacketShimmer var(--topo-burst-shimmer-dur, 1.8s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-burst-normal {
+  animation: topologyEdgeBurstFlow var(--topo-burst-dur, 3.4s) linear infinite,
+    topologyEdgeBurstPulse var(--topo-burst-shimmer-dur, 2.4s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-burst-poe {
+  animation: topologyEdgeBurstFlow var(--topo-burst-dur, 2.35s) linear infinite,
+    topologyEdgeBurstPulse var(--topo-burst-shimmer-dur, 1.9s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-burst-warn {
+  animation: topologyEdgeBurstFlow var(--topo-burst-dur, 1.75s) linear infinite,
+    topologyEdgeBurstPulse var(--topo-burst-shimmer-dur, 1.4s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-burst-critical {
+  animation: topologyEdgeBurstFlow var(--topo-burst-dur, 1.05s) linear infinite,
+    topologyEdgeBurstPulse var(--topo-burst-shimmer-dur, 0.95s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-particle-burst-trace {
+  animation: topologyEdgeBurstFlow var(--topo-burst-dur, 2.0s) linear infinite,
+    topologyEdgeBurstPulse var(--topo-burst-shimmer-dur, 1.65s) ease-in-out infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.topology-edge-label-critical {
+  animation: topologyEdgeGlowCritical 1.35s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.topology-edge-label-warn {
+  animation: topologyEdgeGlowWarn 2.0s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.topology-endpoint-ring-healthy,
+.topology-endpoint-ring-poe,
+.topology-endpoint-ring-warn,
+.topology-endpoint-ring-critical,
+.topology-endpoint-ring-trace,
+.topology-endpoint-ring-secondary-poe,
+.topology-endpoint-ring-secondary-warn,
+.topology-endpoint-ring-secondary-critical,
+.topology-endpoint-ring-secondary-trace,
+.topology-endpoint-halo-healthy,
+.topology-endpoint-halo-poe,
+.topology-endpoint-halo-warn,
+.topology-endpoint-halo-critical,
+.topology-endpoint-halo-trace,
+.topology-mid-ring-healthy,
+.topology-mid-ring-poe,
+.topology-mid-ring-warn,
+.topology-mid-ring-critical,
+.topology-mid-ring-trace,
+.topology-mid-halo-healthy,
+.topology-mid-halo-poe,
+.topology-mid-halo-warn,
+.topology-mid-halo-critical,
+.topology-mid-halo-trace {
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+.topology-endpoint-ring-healthy {
+  animation: topologyEndpointPulse 3.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-endpoint-ring-poe {
+  animation: topologyEndpointPulse 2.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-endpoint-ring-warn {
+  animation: topologyEndpointPulse 1.85s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-endpoint-ring-critical {
+  animation: topologyEndpointPulse 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-endpoint-ring-trace {
+  animation: topologyEndpointPulse 2.0s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-endpoint-ring-secondary-poe {
+  animation: topologyEndpointPulse 2.5s cubic-bezier(0.22, 1, 0.36, 1) 1.25s infinite;
+}
+
+.topology-endpoint-ring-secondary-warn {
+  animation: topologyEndpointPulse 1.85s cubic-bezier(0.22, 1, 0.36, 1) 0.92s infinite;
+}
+
+.topology-endpoint-ring-secondary-critical {
+  animation: topologyEndpointPulse 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0.57s infinite;
+}
+
+.topology-endpoint-ring-secondary-trace {
+  animation: topologyEndpointPulse 2.0s cubic-bezier(0.22, 1, 0.36, 1) 1.0s infinite;
+}
+
+.topology-endpoint-halo-healthy {
+  animation: topologyEndpointGlowBreath 3.4s ease-in-out infinite;
+}
+
+.topology-endpoint-halo-poe {
+  animation: topologyEndpointGlowBreath 2.5s ease-in-out infinite;
+}
+
+.topology-endpoint-halo-warn {
+  animation: topologyEndpointGlowBreath 1.85s ease-in-out infinite;
+}
+
+.topology-endpoint-halo-critical {
+  animation: topologyEndpointGlowBreath 1.15s ease-in-out infinite;
+}
+
+.topology-endpoint-halo-trace {
+  animation: topologyEndpointGlowBreath 2.0s ease-in-out infinite;
+}
+
+.topology-mid-ring-healthy {
+  animation: topologyMidRingPulse 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-mid-ring-poe {
+  animation: topologyMidRingPulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-mid-ring-warn {
+  animation: topologyMidRingPulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-mid-ring-critical {
+  animation: topologyMidRingPulse 1.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-mid-ring-trace {
+  animation: topologyMidRingPulse 1.95s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.topology-mid-halo-healthy {
+  animation: topologyEndpointGlowBreath 3.2s ease-in-out infinite;
+}
+
+.topology-mid-halo-poe {
+  animation: topologyEndpointGlowBreath 2.4s ease-in-out infinite;
+}
+
+.topology-mid-halo-warn {
+  animation: topologyEndpointGlowBreath 1.8s ease-in-out infinite;
+}
+
+.topology-mid-halo-critical {
+  animation: topologyEndpointGlowBreath 1.1s ease-in-out infinite;
+}
+
+.topology-mid-halo-trace {
+  animation: topologyEndpointGlowBreath 1.95s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .snmp-bw-ring-warn,
+  .snmp-bw-ring-critical,
+  .snmp-bw-pulse-warn,
+  .snmp-bw-pulse-critical,
+  .snmp-bw-surface-warn,
+  .snmp-bw-surface-critical,
+  .snmp-bw-bar-warn,
+  .snmp-bw-bar-critical,
+  .snmp-bw-edge-critical,
+  .sparkline-halo-elevated,
+  .sparkline-halo-surge,
+  .sparkline-beacon-ring-elevated,
+  .sparkline-beacon-ring-surge,
+  .sparkline-beacon-core-elevated,
+  .sparkline-beacon-core-surge,
+  .sparkline-aura-elevated,
+  .sparkline-aura-surge,
+  .topology-edge-glow-healthy,
+  .topology-edge-glow-poe,
+  .topology-edge-glow-warn,
+  .topology-edge-glow-critical,
+  .topology-edge-glow-trace,
+  .topology-edge-core-warn,
+  .topology-edge-core-critical,
+  .topology-edge-flow-normal,
+  .topology-edge-flow-poe,
+  .topology-edge-flow-warn,
+  .topology-edge-flow-critical,
+  .topology-edge-flow-trace,
+  .topology-edge-particle-stream-normal,
+  .topology-edge-particle-stream-poe,
+  .topology-edge-particle-stream-warn,
+  .topology-edge-particle-stream-critical,
+  .topology-edge-particle-stream-trace,
+  .topology-edge-particle-burst-normal,
+  .topology-edge-particle-burst-poe,
+  .topology-edge-particle-burst-warn,
+  .topology-edge-particle-burst-critical,
+  .topology-edge-particle-burst-trace,
+  .topology-edge-label-critical,
+  .topology-edge-label-warn,
+  .topology-endpoint-ring-healthy,
+  .topology-endpoint-ring-poe,
+  .topology-endpoint-ring-warn,
+  .topology-endpoint-ring-critical,
+  .topology-endpoint-ring-trace,
+  .topology-endpoint-ring-secondary-poe,
+  .topology-endpoint-ring-secondary-warn,
+  .topology-endpoint-ring-secondary-critical,
+  .topology-endpoint-ring-secondary-trace,
+  .topology-endpoint-halo-healthy,
+  .topology-endpoint-halo-poe,
+  .topology-endpoint-halo-warn,
+  .topology-endpoint-halo-critical,
+  .topology-endpoint-halo-trace,
+  .topology-mid-ring-healthy,
+  .topology-mid-ring-poe,
+  .topology-mid-ring-warn,
+  .topology-mid-ring-critical,
+  .topology-mid-ring-trace,
+  .topology-mid-halo-healthy,
+  .topology-mid-halo-poe,
+  .topology-mid-halo-warn,
+  .topology-mid-halo-critical,
+  .topology-mid-halo-trace {
+    animation: none;
+  }
+
+  .topology-edge-smooth,
+  .topology-edge-particle-cluster {
+    transition: none;
+  }
+}
+
+
+
